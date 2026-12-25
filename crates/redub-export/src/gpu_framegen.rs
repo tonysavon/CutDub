@@ -2022,7 +2022,18 @@ mod tests {
 
     #[test]
     fn gpu_optical_flow_handles_4k_fast() {
-        if detect_gpu_framegen_device().is_none() {
+        let Some(device_name) = detect_gpu_framegen_device() else {
+            return;
+        };
+        let lower = device_name.to_ascii_lowercase();
+        let is_software_rasterizer = lower.contains("llvmpipe")
+            || lower.contains("lavapipe")
+            || lower.contains("swiftshader")
+            || lower.contains("microsoft basic render driver")
+            || lower.contains("warp")
+            || lower.contains("cpu");
+        if is_software_rasterizer {
+            eprintln!("Skipping 4K GPU timing benchmark on software rasterizer: {device_name}");
             return;
         }
         let w = 3840u32;
