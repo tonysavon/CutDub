@@ -1,4 +1,6 @@
 mod app;
+#[cfg(target_os = "macos")]
+mod native_menu;
 
 use std::env;
 use std::path::PathBuf;
@@ -125,7 +127,7 @@ fn main() -> ExitCode {
             .with_icon(eframe::icon_data::from_png_bytes(
                 include_bytes!("../../../assets/icons/cutdub-256.png"),
             ).expect("The bundled CutDub icon must be valid PNG"))
-            .with_title("CutDub — Precision Video Processor")
+            .with_title("CutDub")
             .with_inner_size([1440.0, 880.0])
             .with_min_inner_size([960.0, 620.0])
             .with_drag_and_drop(true),

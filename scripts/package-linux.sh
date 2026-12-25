@@ -23,6 +23,11 @@ mkdir -p "${PKG_DIR}/share/icons/hicolor/scalable/apps"
 mkdir -p "${PKG_DIR}/share/icons/hicolor/256x256/apps"
 
 cp "target/${TARGET}/release/${BIN_NAME}" "${PKG_DIR}/bin/${BIN_NAME}"
+for lib in "target/${TARGET}/release/"*.so*; do
+    if [ -f "${lib}" ]; then
+        cp -P "${lib}" "${PKG_DIR}/bin/"
+    fi
+done
 cp README.md LICENSE "${PKG_DIR}/"
 cp assets/icons/cutdub.svg "${PKG_DIR}/share/icons/hicolor/scalable/apps/cutdub.svg"
 cp assets/icons/cutdub-256.png "${PKG_DIR}/share/icons/hicolor/256x256/apps/cutdub.png"

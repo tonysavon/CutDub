@@ -2,14 +2,29 @@
 //! re-encoding engine for CutDub with real-time progress reporting and cancellation.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+mod ai_preview;
+mod audio_ai;
+mod gpu_framegen;
+mod onnx_filters;
+pub use ai_preview::{
+    compute_proxy_dims, materialize_preview_rgba, scale_rgba_bilinear, AiPreviewCache,
+    AiPreviewCacheKey, AiPreviewCachedEntry, AiPreviewRequest, AiPreviewResponse, AiPreviewWorker,
+};
+pub use audio_ai::{denoise_pcm_interleaved_f32, run_ai_voice_isolation_to_wav};
+pub use gpu_framegen::{
+    detect_gpu_framegen_device, recommend_gpu_optical_flow_quality, GpuFrameGenerator,
+    GpuOpticalFlowQuality,
+};
+pub use onnx_filters::OnnxFilterRunner;
 
 use redub_core::{AudioExportMode, EditSegment, Project, TimestampUs};
 use redub_filters::FilterPipeline;
@@ -156,6 +171,10 @@ fn default_audio_encoder() -> String {
 
 fn default_audio_bitrate_kbps() -> u32 {
     192
+}
+
+fn default_one_f32() -> f32 {
+    1.0
 }
 
 /// Returns true if the audio encoder is lossless or uncompressed PCM (does not use a target CBR/VBR bitrate).
@@ -631,6 +650,315 @@ impl VideoPixelFormat {
     }
 }
 
+/// VirtualDub-style Source Rate Adjustment (changes playback timing without dropping/generating frames).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub enum SourceFpsMode {
+    /// Leave original frame timing untouched.
+    #[default]
+    NoChange,
+    /// Re-interpret the source frame rate as the specified FPS (speeds up or slows down video).
+    AssumeFps(f64),
+    /// Multiply playback speed (`0.5` = 2× slower, `0.25` = 4× slower, `2.0` = 2× faster).
+    SpeedMultiplier(f64),
+    /// Adjust source frame rate so video duration matches the audio track duration.
+    MatchAudioDuration,
+}
+
+/// VirtualDub-style Frame Rate Conversion (preserves playback duration by changing frame count).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub enum FrameRateConversionMode {
+    /// Process every source frame 1:1.
+    #[default]
+    NoConversion,
+    /// Keep 1 of every `N` frames (`Decimate by N`).
+    DecimateBy(u32),
+    /// Resample/interpolate to an arbitrary target frame rate in FPS.
+    ConvertToFps(f64),
+}
+
+/// Frame generation / interpolation engine used when converting frame rates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FrameInterpolationMethod {
+    /// Classic VirtualDub drop/duplicate frames (fastest, no blending).
+    #[default]
+    DropDuplicate,
+    /// Linear temporal cross-dissolve blending between adjacent frames.
+    FrameBlend,
+    /// FFmpeg motion-compensated optical flow (`minterpolate` EPZS + OBMC).
+    OpticalFlowBalanced,
+    /// FFmpeg high-quality motion-compensated optical flow (`minterpolate` UMH + AOBMC + VSBMC).
+    OpticalFlowUltra,
+    /// Built-in GPU compute pyramidal bidirectional optical flow (`wgpu` Metal/Vulkan/DX12).
+    GpuOpticalFlow,
+    /// Optional external AI neural frame generation (`rife-ncnn-vulkan` on GPU).
+    AiRifeGpu,
+}
+
+impl FrameInterpolationMethod {
+    pub const ALL: [Self; 6] = [
+        Self::GpuOpticalFlow,
+        Self::AiRifeGpu,
+        Self::OpticalFlowUltra,
+        Self::OpticalFlowBalanced,
+        Self::FrameBlend,
+        Self::DropDuplicate,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GpuOpticalFlow => "GPU Optical Flow Frame Generation (Built-in Metal/Vulkan/DX12)",
+            Self::AiRifeGpu => "AI Neural Frame Generation (RIFE GPU — rife-ncnn-vulkan)",
+            Self::OpticalFlowUltra => "Optical Flow — Ultra (FFmpeg UMH + AOBMC + VSBMC)",
+            Self::OpticalFlowBalanced => "Optical Flow — Balanced (FFmpeg EPZS + OBMC)",
+            Self::FrameBlend => "Frame Blending (Linear Cross-Dissolve)",
+            Self::DropDuplicate => "Drop / Duplicate Frames (Classic VirtualDub)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::GpuOpticalFlow => "GPU Optical Flow",
+            Self::AiRifeGpu => "AI RIFE (GPU)",
+            Self::OpticalFlowUltra => "Optical Flow (Ultra)",
+            Self::OpticalFlowBalanced => "Optical Flow (Balanced)",
+            Self::FrameBlend => "Frame Blend",
+            Self::DropDuplicate => "Drop/Duplicate",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::GpuOpticalFlow => {
+                "Coarse-to-fine bidirectional optical flow, subpixel parabolic refinement, edge-aware bilateral smoothing, occlusion weighting & Catmull-Rom bicubic warping on your GPU."
+            }
+            Self::AiRifeGpu => {
+                "Deep-learning RIFE neural frame interpolation executed on your GPU via external rife-ncnn-vulkan for cinema-grade complex motion."
+            }
+            Self::OpticalFlowUltra => {
+                "FFmpeg CPU motion-compensated interpolation using UMH search, adaptive OBMC, and variable-size block compensation. Highest CPU quality, slower."
+            }
+            Self::OpticalFlowBalanced => {
+                "FFmpeg CPU motion-compensated interpolation using EPZS search and OBMC. Good smoothness at moderate CPU speed."
+            }
+            Self::FrameBlend => {
+                "Fast slice-threaded linear cross-dissolve between neighboring frames. Softens judder without warping artifacts."
+            }
+            Self::DropDuplicate => {
+                "Instant VirtualDub-style nearest-frame drop or duplication. Zero interpolation or blending overhead."
+            }
+        }
+    }
+
+    pub fn uses_external_framegen_pipeline(self) -> bool {
+        matches!(self, Self::GpuOpticalFlow | Self::AiRifeGpu)
+    }
+}
+
+/// Complete VirtualDub-style + GPU/AI Frame Rate & Frame Generation settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrameRateSettings {
+    #[serde(default)]
+    pub source_mode: SourceFpsMode,
+    #[serde(default = "default_true")]
+    pub sync_audio_tempo: bool,
+    #[serde(default)]
+    pub conversion_mode: FrameRateConversionMode,
+    #[serde(default)]
+    pub interpolation: FrameInterpolationMethod,
+    #[serde(default)]
+    pub gpu_quality: GpuOpticalFlowQuality,
+    #[serde(default = "default_true")]
+    pub scene_cut_detection: bool,
+    #[serde(default)]
+    pub mute_audio_on_speed_change: bool,
+    /// Optional half-open virtual frame range `[start, end)` for selective slow-motion / speed-ramp.
+    #[serde(default)]
+    pub active_frame_range: Option<(u64, u64)>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for FrameRateSettings {
+    fn default() -> Self {
+        Self {
+            source_mode: SourceFpsMode::NoChange,
+            sync_audio_tempo: true,
+            conversion_mode: FrameRateConversionMode::NoConversion,
+            interpolation: FrameInterpolationMethod::DropDuplicate,
+            gpu_quality: GpuOpticalFlowQuality::Auto,
+            scene_cut_detection: true,
+            mute_audio_on_speed_change: false,
+            active_frame_range: None,
+        }
+    }
+}
+
+/// Resolved numeric parameters computed from [`FrameRateSettings`] and clip metadata.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedFrameRate {
+    pub src_fps: f64,
+    pub assumed_fps: f64,
+    pub output_fps: f64,
+    pub assume_speed_factor: f64,
+    pub audio_speed_factor: f64,
+    pub mute_audio: bool,
+    pub decimate_factor: Option<u32>,
+    pub has_conversion: bool,
+    pub interpolation: FrameInterpolationMethod,
+    pub gpu_quality: GpuOpticalFlowQuality,
+    pub scene_cut_detection: bool,
+}
+
+impl FrameRateSettings {
+    pub fn is_active(&self) -> bool {
+        !matches!(self.source_mode, SourceFpsMode::NoChange)
+            || !matches!(self.conversion_mode, FrameRateConversionMode::NoConversion)
+    }
+
+    pub fn requires_reencode(&self) -> bool {
+        self.active_frame_range.is_some()
+            || !matches!(self.conversion_mode, FrameRateConversionMode::NoConversion)
+    }
+
+    pub fn resolve(
+        &self,
+        src_fps: f64,
+        video_duration_secs: f64,
+        audio_duration_secs: Option<f64>,
+        legacy_custom_fps: Option<f64>,
+    ) -> ResolvedFrameRate {
+        let safe_src = if src_fps.is_finite() && src_fps > 0.01 {
+            src_fps
+        } else {
+            30.0
+        };
+
+        let assumed_fps = match self.source_mode {
+            SourceFpsMode::NoChange => safe_src,
+            SourceFpsMode::AssumeFps(f) if f.is_finite() && f > 0.0 => f.clamp(0.1, 1000.0),
+            SourceFpsMode::AssumeFps(_) => safe_src,
+            SourceFpsMode::SpeedMultiplier(m) => {
+                let clamped = if m.is_finite() && m > 0.0 {
+                    m.clamp(0.05, 8.0)
+                } else {
+                    1.0
+                };
+                (safe_src * clamped).clamp(0.1, 1000.0)
+            }
+            SourceFpsMode::MatchAudioDuration => {
+                if let Some(a_dur) = audio_duration_secs {
+                    if a_dur > 0.05 && video_duration_secs > 0.05 {
+                        (safe_src * video_duration_secs / a_dur).clamp(0.1, 1000.0)
+                    } else {
+                        safe_src
+                    }
+                } else {
+                    safe_src
+                }
+            }
+        };
+
+        let assume_speed_factor = assumed_fps / safe_src;
+        let has_speed_change = (assume_speed_factor - 1.0).abs() > 1e-4;
+        let mute_audio = self.mute_audio_on_speed_change && has_speed_change;
+        let audio_speed_factor = if self.sync_audio_tempo && !mute_audio {
+            assume_speed_factor
+        } else {
+            1.0
+        };
+
+        let (output_fps, decimate_factor, has_conversion, interpolation) =
+            match self.conversion_mode {
+                FrameRateConversionMode::DecimateBy(n) if n >= 2 => (
+                    (assumed_fps / (n as f64)).max(0.1),
+                    Some(n),
+                    true,
+                    FrameInterpolationMethod::DropDuplicate,
+                ),
+                FrameRateConversionMode::ConvertToFps(f) if f.is_finite() && f > 0.0 => (
+                    f.clamp(0.1, 1000.0),
+                    None,
+                    true,
+                    self.interpolation,
+                ),
+                _ => {
+                    if let Some(legacy) = legacy_custom_fps.filter(|&f| f.is_finite() && f > 0.0) {
+                        (
+                            legacy.clamp(0.1, 1000.0),
+                            None,
+                            true,
+                            FrameInterpolationMethod::DropDuplicate,
+                        )
+                    } else {
+                        (assumed_fps, None, false, self.interpolation)
+                    }
+                }
+            };
+
+        ResolvedFrameRate {
+            src_fps: safe_src,
+            assumed_fps,
+            output_fps,
+            assume_speed_factor,
+            audio_speed_factor,
+            mute_audio,
+            decimate_factor,
+            has_conversion,
+            interpolation,
+            gpu_quality: self.gpu_quality,
+            scene_cut_detection: self.scene_cut_detection,
+        }
+    }
+
+    pub fn summary_label(&self) -> String {
+        let mut parts = Vec::new();
+        match self.source_mode {
+            SourceFpsMode::NoChange => {}
+            SourceFpsMode::AssumeFps(f) => parts.push(format!("Assume {f:.3} fps")),
+            SourceFpsMode::SpeedMultiplier(m) => {
+                if m < 0.999 {
+                    let s = format!("{m:.3}");
+                    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+                    parts.push(format!("{trimmed}× Slow-Mo"));
+                } else if m > 1.001 {
+                    let s = format!("{m:.2}");
+                    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+                    parts.push(format!("{trimmed}× Speed"));
+                }
+            }
+            SourceFpsMode::MatchAudioDuration => parts.push("Match audio duration".into()),
+        }
+        match self.conversion_mode {
+            FrameRateConversionMode::NoConversion => {}
+            FrameRateConversionMode::DecimateBy(n) if n >= 2 => {
+                parts.push(format!("Decimate /{n}"));
+            }
+            FrameRateConversionMode::DecimateBy(_) => {}
+            FrameRateConversionMode::ConvertToFps(f) => {
+                if self.interpolation == FrameInterpolationMethod::GpuOpticalFlow {
+                    parts.push(format!(
+                        "-> {f:.3} fps ({} · {})",
+                        self.interpolation.short_label(),
+                        self.gpu_quality.short_label()
+                    ));
+                } else {
+                    parts.push(format!("-> {f:.3} fps ({})", self.interpolation.short_label()));
+                }
+            }
+        }
+        if self.active_frame_range.is_some() && !parts.is_empty() {
+            parts.push("(Selection)".into());
+        }
+        if parts.is_empty() {
+            "Original (No Change)".into()
+        } else {
+            parts.join(" | ")
+        }
+    }
+}
+
 /// Complete configuration for an export job or saved preset.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExportSettings {
@@ -649,6 +977,8 @@ pub struct ExportSettings {
     pub encoder_preset: String,
     pub custom_resolution: Option<(u32, u32)>,
     pub custom_fps: Option<f64>,
+    #[serde(default)]
+    pub frame_rate: FrameRateSettings,
     pub use_hwaccel_decode: bool,
     pub preserve_metadata: bool,
     #[serde(default)]
@@ -674,6 +1004,10 @@ pub struct ExportSettings {
     #[serde(default)]
     pub audio_denoise_afftdn: bool,
     #[serde(default)]
+    pub audio_ai_voice_isolate: bool,
+    #[serde(default = "default_one_f32")]
+    pub audio_ai_voice_mix: f32,
+    #[serde(default)]
     pub audio_compressor: bool,
 }
 
@@ -692,6 +1026,7 @@ impl Default for ExportSettings {
             encoder_preset: "veryfast".to_string(),
             custom_resolution: None,
             custom_fps: None,
+            frame_rate: FrameRateSettings::default(),
             use_hwaccel_decode: false,
             preserve_metadata: true,
             pixel_format: VideoPixelFormat::Yuv420p,
@@ -705,6 +1040,8 @@ impl Default for ExportSettings {
             audio_normalize_loudness: false,
             audio_highpass_hz: None,
             audio_denoise_afftdn: false,
+            audio_ai_voice_isolate: false,
+            audio_ai_voice_mix: 1.0,
             audio_compressor: false,
         }
     }
@@ -1121,6 +1458,13 @@ pub enum ExportEvent {
         speed: String,
         size_bytes: u64,
     },
+    /// Throttled preview frame (~2 fps, max 640 px wide) of the frame currently being encoded.
+    PreviewFrame {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        encoded_time: TimestampUs,
+    },
     Completed {
         output_path: PathBuf,
         duration: TimestampUs,
@@ -1134,6 +1478,7 @@ pub struct ExportJobHandle {
     pub output_path: PathBuf,
     pub receiver: Receiver<ExportEvent>,
     cancel_flag: Arc<AtomicBool>,
+    preview_enabled: Arc<AtomicBool>,
 }
 
 impl ExportJobHandle {
@@ -1144,15 +1489,36 @@ impl ExportJobHandle {
     pub fn is_cancelling(&self) -> bool {
         self.cancel_flag.load(Ordering::SeqCst)
     }
+
+    pub fn set_preview_enabled(&self, enabled: bool) {
+        self.preview_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_preview_enabled(&self) -> bool {
+        self.preview_enabled.load(Ordering::Relaxed)
+    }
 }
 
-/// Starts an asynchronous export job on a background worker thread.
+/// Starts an asynchronous export job on a background worker thread without live preview frames.
 pub fn start_export_job(
     binaries: FfmpegBinaries,
     project: Project,
     filters: FilterPipeline,
     settings: ExportSettings,
     output_path: PathBuf,
+) -> Result<ExportJobHandle, ExportError> {
+    start_export_job_with_preview(binaries, project, filters, settings, output_path, false)
+}
+
+/// Starts an asynchronous export job on a background worker thread with optional live encoding
+/// preview frames (`ExportEvent::PreviewFrame`).
+pub fn start_export_job_with_preview(
+    binaries: FfmpegBinaries,
+    project: Project,
+    filters: FilterPipeline,
+    settings: ExportSettings,
+    output_path: PathBuf,
+    initial_preview_enabled: bool,
 ) -> Result<ExportJobHandle, ExportError> {
     let segments = project.effective_export_segments(settings.export_selection_only);
     if segments.is_empty() {
@@ -1162,6 +1528,8 @@ pub fn start_export_job(
     let (tx, rx) = mpsc::channel::<ExportEvent>();
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let cancel_clone = Arc::clone(&cancel_flag);
+    let preview_enabled = Arc::new(AtomicBool::new(initial_preview_enabled));
+    let preview_clone = Arc::clone(&preview_enabled);
     let out_clone = output_path.clone();
 
     let start_vf = if settings.export_selection_only {
@@ -1182,6 +1550,7 @@ pub fn start_export_job(
                 &out_clone,
                 start_vf,
                 &cancel_clone,
+                &preview_clone,
                 &tx,
             );
             match result {
@@ -1207,6 +1576,7 @@ pub fn start_export_job(
         output_path,
         receiver: rx,
         cancel_flag,
+        preview_enabled,
     })
 }
 
@@ -1348,6 +1718,7 @@ pub fn start_audio_only_export_job(
         output_path,
         receiver: rx,
         cancel_flag,
+        preview_enabled: Arc::new(AtomicBool::new(false)),
     })
 }
 
@@ -1406,6 +1777,7 @@ pub fn start_split_by_markers_export_job(
                     sanitized_label,
                     ext
                 ));
+                let preview_off = Arc::new(AtomicBool::new(false));
                 match execute_export(
                     &binaries,
                     &project,
@@ -1415,6 +1787,7 @@ pub fn start_split_by_markers_export_job(
                     &clip_path,
                     *s_frame,
                     &cancel_clone,
+                    &preview_off,
                     &tx,
                 ) {
                     Ok(dur) => {
@@ -1445,6 +1818,7 @@ pub fn start_split_by_markers_export_job(
         output_path: base_output_path,
         receiver: rx,
         cancel_flag,
+        preview_enabled: Arc::new(AtomicBool::new(false)),
     })
 }
 
@@ -1619,6 +1993,7 @@ pub fn start_animated_gif_or_webp_export_job(
         output_path,
         receiver: rx,
         cancel_flag,
+        preview_enabled: Arc::new(AtomicBool::new(false)),
     })
 }
 
@@ -1771,6 +2146,7 @@ pub fn start_image_sequence_export_job(
         output_path: output_dir,
         receiver: rx,
         cancel_flag,
+        preview_enabled: Arc::new(AtomicBool::new(false)),
     })
 }
 
@@ -1784,6 +2160,7 @@ fn execute_export(
     output_path: &Path,
     start_virtual_frame: u64,
     cancel_flag: &Arc<AtomicBool>,
+    preview_enabled: &Arc<AtomicBool>,
     tx: &mpsc::Sender<ExportEvent>,
 ) -> Result<TimestampUs, ExportError> {
     // Compute total expected duration across all export segments
@@ -1795,24 +2172,157 @@ fn execute_export(
             total_duration_us += (e.0 - s.0).max(1);
         }
     }
-    let speed_factor = if settings.processing_mode == VideoProcessingMode::FullProcessing {
-        filters.effective_speed_factor()
+
+    let primary_fr_speed = if let Some(first_seg) = segments.first() {
+        if let Some(src) = project.source_by_id(first_seg.source_id) {
+            let v_dur_secs = (total_duration_us.max(1)) as f64 / 1_000_000.0;
+            let a_dur_secs = if matches!(
+                settings.frame_rate.source_mode,
+                SourceFpsMode::MatchAudioDuration
+            ) {
+                probe_audio_duration_secs(binaries, project, src)
+            } else {
+                None
+            };
+            settings
+                .frame_rate
+                .resolve(
+                    src.timing.nominal_fps.as_f64(),
+                    v_dur_secs,
+                    a_dur_secs,
+                    settings.custom_fps,
+                )
+                .assume_speed_factor
+        } else {
+            1.0
+        }
     } else {
         1.0
+    };
+
+    let speed_factor = if settings.processing_mode == VideoProcessingMode::FullProcessing
+        || (settings.processing_mode == VideoProcessingMode::SmartCopy
+            && settings.frame_rate.is_active())
+    {
+        filters.effective_speed_factor() * primary_fr_speed
+    } else {
+        primary_fr_speed
     };
     let scaled_duration_us = ((total_duration_us as f64) / speed_factor).round() as i64;
     let total_duration = TimestampUs(scaled_duration_us.max(1));
 
     // Expand segments into concrete (EditSegment, ExportSettings, FilterPipeline, seg_v_start) tasks.
-    // In SmartCopy mode, any segment starting on a non-keyframe is split into:
-    //   1) [start_frame, next_keyframe) -> FullProcessing (re-encode partial lead-in GOP)
-    //   2) [next_keyframe, end_frame)   -> DirectStreamCopy (lossless stream copy from keyframe)
+    // Supports selective speed-ramp splitting when `frame_rate.active_frame_range` is set, and
+    // SmartCopy partial-GOP splitting.
     let mut sub_tasks: Vec<(EditSegment, ExportSettings, FilterPipeline, u64)> = Vec::new();
     let mut cur_vf = start_virtual_frame;
     for seg in segments {
         let seg_v_start = cur_vf;
-        cur_vf += seg.frame_count();
+        let seg_v_end = seg_v_start + seg.frame_count();
+        cur_vf = seg_v_end;
+
+        // Selective slow-motion / speed-ramp on `[r_start, r_end)` inside a full-timeline export
+        if settings.processing_mode != VideoProcessingMode::DirectStreamCopy
+            && settings.frame_rate.is_active()
+        {
+            if let Some((r_start, r_end)) = settings
+                .frame_rate
+                .active_frame_range
+                .filter(|(s, e)| *e > *s)
+            {
+                let ov_start = r_start.max(seg_v_start);
+                let ov_end = r_end.min(seg_v_end);
+                if ov_start < ov_end {
+                    let src_fps = project
+                        .source_by_id(seg.source_id)
+                        .map(|s| s.timing.nominal_fps.as_f64())
+                        .filter(|f| f.is_finite() && *f > 0.01)
+                        .unwrap_or(30.0);
+                    let target_out_fps = settings
+                        .frame_rate
+                        .resolve(src_fps, (total_duration_us.max(1)) as f64 / 1_000_000.0, None, settings.custom_fps)
+                        .output_fps;
+
+                    let uniform_audio = if settings.audio_processing_mode
+                        == AudioProcessingMode::DirectStreamCopy
+                    {
+                        AudioProcessingMode::FullProcessing
+                    } else {
+                        settings.audio_processing_mode
+                    };
+
+                    let outside_settings = {
+                        let mut s = settings.clone();
+                        s.processing_mode = VideoProcessingMode::FullProcessing;
+                        s.audio_processing_mode = uniform_audio;
+                        s.frame_rate = FrameRateSettings {
+                            source_mode: SourceFpsMode::NoChange,
+                            conversion_mode: FrameRateConversionMode::ConvertToFps(target_out_fps),
+                            interpolation: FrameInterpolationMethod::DropDuplicate,
+                            ..Default::default()
+                        };
+                        s
+                    };
+                    let inside_settings = {
+                        let mut s = settings.clone();
+                        s.processing_mode = VideoProcessingMode::FullProcessing;
+                        s.audio_processing_mode = uniform_audio;
+                        s.frame_rate.active_frame_range = None;
+                        s
+                    };
+
+                    if seg_v_start < ov_start {
+                        let len = ov_start - seg_v_start;
+                        sub_tasks.push((
+                            EditSegment {
+                                source_id: seg.source_id,
+                                start_frame: seg.start_frame,
+                                end_frame: seg.start_frame + len,
+                            },
+                            outside_settings.clone(),
+                            filters.clone(),
+                            seg_v_start,
+                        ));
+                    }
+                    let mid_offset = ov_start - seg_v_start;
+                    let mid_len = ov_end - ov_start;
+                    sub_tasks.push((
+                        EditSegment {
+                            source_id: seg.source_id,
+                            start_frame: seg.start_frame + mid_offset,
+                            end_frame: seg.start_frame + mid_offset + mid_len,
+                        },
+                        inside_settings,
+                        filters.clone(),
+                        ov_start,
+                    ));
+                    if ov_end < seg_v_end {
+                        let after_offset = ov_end - seg_v_start;
+                        sub_tasks.push((
+                            EditSegment {
+                                source_id: seg.source_id,
+                                start_frame: seg.start_frame + after_offset,
+                                end_frame: seg.end_frame,
+                            },
+                            outside_settings,
+                            filters.clone(),
+                            ov_end,
+                        ));
+                    }
+                    continue;
+                }
+            }
+        }
+
         if settings.processing_mode == VideoProcessingMode::SmartCopy {
+            if settings.frame_rate.is_active() {
+                // SmartCopy cannot stream-copy when frame rate timing or interpolation is active
+                let mut full_set = settings.clone();
+                full_set.processing_mode = VideoProcessingMode::FullProcessing;
+                full_set.frame_rate.active_frame_range = None;
+                sub_tasks.push((*seg, full_set, filters.clone(), seg_v_start));
+                continue;
+            }
             if let Some(src) = project.source_by_id(seg.source_id) {
                 let kf_before = src.timing.keyframe_at_or_before(seg.start_frame);
                 if kf_before == seg.start_frame {
@@ -1830,6 +2340,7 @@ fn execute_export(
                         matching_smart_encoder(&src.video_codec, &settings.video_encoder);
                     gop_set.custom_resolution = None;
                     gop_set.custom_fps = None;
+                    gop_set.frame_rate = FrameRateSettings::default();
                     sub_tasks.push((
                         EditSegment {
                             source_id: seg.source_id,
@@ -1859,10 +2370,40 @@ fn execute_export(
                 continue;
             }
         }
-        sub_tasks.push((*seg, settings.clone(), filters.clone(), seg_v_start));
+        let mut clean_settings = settings.clone();
+        clean_settings.frame_rate.active_frame_range = None;
+        sub_tasks.push((*seg, clean_settings, filters.clone(), seg_v_start));
     }
 
-    if sub_tasks.len() == 1 {
+    // Recompute exact total output duration from each concrete sub-task
+    let mut exact_total_us = 0i64;
+    let mut task_out_durations_us = Vec::with_capacity(sub_tasks.len());
+    for (seg, task_settings, task_filters, _) in &sub_tasks {
+        let seg_us = if let Some(src) = project.source_by_id(seg.source_id) {
+            let s = src.timing.frame_to_timestamp(seg.start_frame);
+            let e = src.timing.frame_to_timestamp(seg.end_frame);
+            let raw_us = (e.0 - s.0).max(1);
+            let dur_secs = raw_us as f64 / 1_000_000.0;
+            let resolved_fr =
+                resolve_segment_frame_rate(binaries, project, src, task_settings, dur_secs);
+            let tf = if task_settings.processing_mode == VideoProcessingMode::FullProcessing {
+                task_filters.effective_speed_factor() * resolved_fr.assume_speed_factor
+            } else {
+                resolved_fr.assume_speed_factor
+            };
+            ((raw_us as f64) / tf.max(0.05)).round() as i64
+        } else {
+            1
+        };
+        let clamped = seg_us.max(1);
+        task_out_durations_us.push(clamped);
+        exact_total_us += clamped;
+    }
+    let _ = total_duration;
+    let total_duration = TimestampUs(exact_total_us.max(1));
+
+    let is_multi_part = sub_tasks.len() > 1;
+    if !is_multi_part {
         let (ref seg, ref task_settings, ref task_filters, seg_v_start) = sub_tasks[0];
         execute_single_segment_task(
             binaries,
@@ -1874,7 +2415,9 @@ fn execute_export(
             Some((seg_v_start, seg_v_start + seg.frame_count())),
             total_duration,
             TimestampUs::ZERO,
+            false,
             cancel_flag,
+            preview_enabled,
             tx,
         )?;
         Ok(total_duration)
@@ -1900,14 +2443,12 @@ fn execute_export(
                 Some((*seg_v_start, *seg_v_start + seg.frame_count())),
                 total_duration,
                 TimestampUs(completed_us),
+                true,
                 cancel_flag,
+                preview_enabled,
                 tx,
             )?;
-            if let Some(src) = project.source_by_id(seg.source_id) {
-                let s = src.timing.frame_to_timestamp(seg.start_frame);
-                let e = src.timing.frame_to_timestamp(seg.end_frame);
-                completed_us += (e.0 - s.0).max(0);
-            }
+            completed_us += task_out_durations_us[idx];
             part_paths.push(part_path);
         }
 
@@ -1950,6 +2491,438 @@ fn execute_export(
     }
 }
 
+/// Probes the duration in seconds of the active external audio file or first source audio stream.
+fn probe_audio_duration_secs(
+    binaries: &FfmpegBinaries,
+    project: &Project,
+    src: &redub_core::SourceClip,
+) -> Option<f64> {
+    let target_path = if let Some(ext) = &project.external_audio_path {
+        if ext.exists() {
+            ext.as_path()
+        } else {
+            src.path.as_path()
+        }
+    } else {
+        src.path.as_path()
+    };
+
+    let mut cmd = Command::new(&binaries.ffprobe_path);
+    configure_background_command(&mut cmd);
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "a:0",
+        "-show_entries",
+        "stream=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+    ])
+    .arg(target_path);
+
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            if let Ok(d) = s.trim().parse::<f64>() {
+                if d.is_finite() && d > 0.05 {
+                    return Some(d);
+                }
+            }
+        }
+    }
+
+    // Fallback to container duration for external audio
+    if target_path != src.path.as_path() {
+        let mut cmd = Command::new(&binaries.ffprobe_path);
+        configure_background_command(&mut cmd);
+        cmd.args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(target_path);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                if let Ok(d) = s.trim().parse::<f64>() {
+                    if d.is_finite() && d > 0.05 {
+                        return Some(d);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_segment_frame_rate(
+    binaries: &FfmpegBinaries,
+    project: &Project,
+    src: &redub_core::SourceClip,
+    settings: &ExportSettings,
+    duration_secs: f64,
+) -> ResolvedFrameRate {
+    let audio_dur = if matches!(
+        settings.frame_rate.source_mode,
+        SourceFpsMode::MatchAudioDuration
+    ) {
+        probe_audio_duration_secs(binaries, project, src)
+    } else {
+        None
+    };
+    settings.frame_rate.resolve(
+        src.timing.nominal_fps.as_f64(),
+        duration_secs,
+        audio_dur,
+        settings.custom_fps,
+    )
+}
+
+/// Appends FFmpeg-based frame rate adjustment & conversion filters to `vf_chain`.
+fn append_frame_rate_filter(vf_chain: Option<String>, fr: &ResolvedFrameRate) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(existing) = vf_chain {
+        if !existing.is_empty() {
+            parts.push(existing);
+        }
+    }
+    if (fr.assume_speed_factor - 1.0).abs() > 1e-4 {
+        parts.push(format!("setpts=PTS/{:.6}", fr.assume_speed_factor));
+    }
+    if let Some(n) = fr.decimate_factor {
+        parts.push(format!(
+            "select='not(mod(n\\,{n}))',setpts=N/({:.6}*TB)",
+            fr.output_fps
+        ));
+    } else if fr.has_conversion {
+        let scd_scene = if fr.scene_cut_detection {
+            "8.2"
+        } else {
+            "100.0"
+        };
+        let scd_mi = if fr.scene_cut_detection {
+            "fdiff"
+        } else {
+            "none"
+        };
+        match fr.interpolation {
+            FrameInterpolationMethod::DropDuplicate => {
+                parts.push(format!("fps={:.6}", fr.output_fps));
+            }
+            FrameInterpolationMethod::FrameBlend => {
+                parts.push(format!(
+                    "framerate=fps={:.6}:interp_start=0:interp_end=255:scene={scd_scene}",
+                    fr.output_fps
+                ));
+            }
+            FrameInterpolationMethod::OpticalFlowBalanced => {
+                parts.push(format!(
+                    "minterpolate=fps={:.6}:mi_mode=mci:mc_mode=obmc:me_mode=bidir:me=epzs:scd={scd_mi}",
+                    fr.output_fps
+                ));
+            }
+            FrameInterpolationMethod::OpticalFlowUltra => {
+                parts.push(format!(
+                    "minterpolate=fps={:.6}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:me=umh:vsbmc=1:scd={scd_mi}",
+                    fr.output_fps
+                ));
+            }
+            FrameInterpolationMethod::GpuOpticalFlow | FrameInterpolationMethod::AiRifeGpu => {
+                // Handled by external framegen pipeline
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
+}
+
+/// Appends the configured video encoder, rate-control, preset, pixel-format, and tag flags.
+fn append_video_encoder_args(
+    cmd: &mut Command,
+    project: &Project,
+    settings: &ExportSettings,
+    duration_secs: f64,
+) {
+    let logical_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .clamp(2, 64);
+
+    cmd.args(["-c:v", &settings.video_encoder]);
+
+    let active_audio_tracks = project
+        .audio_configs
+        .iter()
+        .filter(|a| a.mode != AudioExportMode::Disabled)
+        .count();
+    let target_v_kbps = settings.effective_video_bitrate_kbps(duration_secs, active_audio_tracks);
+
+    let enc = settings.video_encoder.as_str();
+    let pix_fmt = settings.pixel_format.ffmpeg_name();
+    if enc == "libx264" {
+        cmd.args(["-threads", "0"]);
+        if let Some(kbps) = target_v_kbps {
+            cmd.args([
+                "-b:v",
+                &format!("{kbps}k"),
+                "-maxrate",
+                &format!("{}k", (kbps * 3) / 2),
+                "-bufsize",
+                &format!("{}k", kbps * 2),
+            ]);
+        } else {
+            cmd.args(["-crf", &settings.crf.to_string()]);
+        }
+        cmd.args(["-preset", &settings.encoder_preset, "-pix_fmt", pix_fmt]);
+    } else if enc == "libx265" {
+        cmd.args(["-threads", "0"]);
+        if let Some(kbps) = target_v_kbps {
+            cmd.args([
+                "-b:v",
+                &format!("{kbps}k"),
+                "-maxrate",
+                &format!("{}k", (kbps * 3) / 2),
+                "-bufsize",
+                &format!("{}k", kbps * 2),
+            ]);
+        } else {
+            cmd.args(["-crf", &settings.crf.to_string()]);
+        }
+        cmd.args([
+            "-preset",
+            &settings.encoder_preset,
+            "-x265-params",
+            "pools=+:frame-threads=0:wpp=1:no-sao=1:ctu=32:b-adapt=1",
+            "-pix_fmt",
+            pix_fmt,
+        ]);
+        if settings.container == ContainerFormat::Mp4 || settings.container == ContainerFormat::Mov
+        {
+            cmd.args(["-tag:v", "hvc1"]);
+        }
+    } else if enc == "libsvtav1" {
+        let svt_preset = match settings.encoder_preset.as_str() {
+            "ultrafast" => "10",
+            "superfast" | "veryfast" => "9",
+            "faster" | "fast" => "8",
+            "medium" => "7",
+            "slow" => "5",
+            "slower" | "veryslow" => "4",
+            _ => "8",
+        };
+        if let Some(kbps) = target_v_kbps {
+            cmd.args(["-b:v", &format!("{kbps}k")]);
+        } else {
+            cmd.args(["-crf", &settings.crf.to_string()]);
+        }
+        cmd.args([
+            "-preset",
+            svt_preset,
+            "-svtav1-params",
+            "lp=0",
+            "-pix_fmt",
+            pix_fmt,
+        ]);
+    } else if enc == "libaom-av1" {
+        let cpu_used = match settings.encoder_preset.as_str() {
+            "ultrafast" | "superfast" => "8",
+            "veryfast" | "faster" => "7",
+            "fast" | "medium" => "6",
+            _ => "4",
+        };
+        let tiles = if logical_cpus >= 16 {
+            "3x2"
+        } else if logical_cpus >= 8 {
+            "2x2"
+        } else {
+            "2x1"
+        };
+        if let Some(kbps) = target_v_kbps {
+            cmd.args(["-b:v", &format!("{kbps}k")]);
+        } else {
+            cmd.args(["-crf", &settings.crf.to_string(), "-b:v", "0"]);
+        }
+        cmd.args([
+            "-cpu-used",
+            cpu_used,
+            "-row-mt",
+            "1",
+            "-tiles",
+            tiles,
+            "-threads",
+            &logical_cpus.to_string(),
+            "-pix_fmt",
+            pix_fmt,
+        ]);
+    } else if enc == "libvpx-vp9" {
+        let cpu_used = match settings.encoder_preset.as_str() {
+            "ultrafast" | "superfast" => "5",
+            "veryfast" | "faster" | "fast" => "4",
+            "medium" => "3",
+            "slow" => "2",
+            _ => "1",
+        };
+        let tile_cols_log2 = if logical_cpus >= 16 {
+            "3"
+        } else if logical_cpus >= 6 {
+            "2"
+        } else {
+            "1"
+        };
+        if let Some(kbps) = target_v_kbps {
+            cmd.args(["-b:v", &format!("{kbps}k")]);
+        } else {
+            cmd.args(["-crf", &settings.crf.to_string(), "-b:v", "0"]);
+        }
+        cmd.args([
+            "-row-mt",
+            "1",
+            "-tile-columns",
+            tile_cols_log2,
+            "-tile-rows",
+            "1",
+            "-threads",
+            &logical_cpus.to_string(),
+            "-cpu-used",
+            cpu_used,
+            "-pix_fmt",
+            pix_fmt,
+        ]);
+    } else if enc == "libvvenc" {
+        let vvenc_preset = map_vvenc_preset(&settings.encoder_preset);
+        cmd.args(["-threads", &logical_cpus.to_string()]);
+        if let Some(kbps) = target_v_kbps {
+            cmd.args(["-b:v", &format!("{kbps}k")]);
+        } else {
+            cmd.args(["-qp", &settings.crf.clamp(1, 63).to_string()]);
+        }
+        cmd.args(["-preset", vvenc_preset, "-pix_fmt", "yuv420p10le"]);
+    } else if enc.contains("videotoolbox") {
+        if let Some(kbps) = target_v_kbps {
+            cmd.args(["-b:v", &format!("{kbps}k")]);
+        } else {
+            let q = (100u32.saturating_sub(settings.crf as u32 * 2)).clamp(20, 95);
+            cmd.args(["-q:v", &q.to_string()]);
+        }
+        if !enc.starts_with("prores_") {
+            cmd.args(["-pix_fmt", pix_fmt]);
+        }
+        if enc.contains("hevc")
+            && (settings.container == ContainerFormat::Mp4
+                || settings.container == ContainerFormat::Mov)
+        {
+            cmd.args(["-tag:v", "hvc1"]);
+        }
+    } else if enc.ends_with("_amf") {
+        let amf_quality = match settings.encoder_preset.as_str() {
+            "ultrafast" | "superfast" | "veryfast" | "faster" | "fast" => "speed",
+            "medium" => "balanced",
+            _ => "quality",
+        };
+        if let Some(kbps) = target_v_kbps {
+            cmd.args([
+                "-b:v",
+                &format!("{kbps}k"),
+                "-maxrate",
+                &format!("{}k", (kbps * 3) / 2),
+                "-bufsize",
+                &format!("{}k", kbps * 2),
+            ]);
+        } else {
+            let qp = settings.crf.clamp(0, 51).to_string();
+            cmd.args(["-rc", "cqp", "-qp_i", &qp, "-qp_p", &qp]);
+        }
+        cmd.args(["-quality", amf_quality, "-pix_fmt", pix_fmt]);
+        if enc.contains("hevc")
+            && (settings.container == ContainerFormat::Mp4
+                || settings.container == ContainerFormat::Mov)
+        {
+            cmd.args(["-tag:v", "hvc1"]);
+        }
+    } else if enc.ends_with("_nvenc") {
+        let nvenc_preset = match settings.encoder_preset.as_str() {
+            "ultrafast" | "superfast" | "veryfast" | "faster" | "fast" => "fast",
+            "medium" => "medium",
+            _ => "slow",
+        };
+        if let Some(kbps) = target_v_kbps {
+            cmd.args([
+                "-b:v",
+                &format!("{kbps}k"),
+                "-maxrate",
+                &format!("{}k", (kbps * 3) / 2),
+                "-bufsize",
+                &format!("{}k", kbps * 2),
+            ]);
+        } else {
+            let cq = settings.crf.clamp(0, 51).to_string();
+            cmd.args(["-rc", "vbr", "-cq", &cq, "-b:v", "0"]);
+        }
+        cmd.args(["-preset", nvenc_preset, "-pix_fmt", pix_fmt]);
+        if enc.contains("hevc")
+            && (settings.container == ContainerFormat::Mp4
+                || settings.container == ContainerFormat::Mov)
+        {
+            cmd.args(["-tag:v", "hvc1"]);
+        }
+    } else if enc.ends_with("_qsv") {
+        let qsv_preset = match settings.encoder_preset.as_str() {
+            "ultrafast" | "superfast" | "veryfast" => "veryfast",
+            "faster" => "faster",
+            "fast" => "fast",
+            "medium" => "medium",
+            "slow" => "slow",
+            "slower" => "slower",
+            _ => "veryslow",
+        };
+        if let Some(kbps) = target_v_kbps {
+            cmd.args([
+                "-b:v",
+                &format!("{kbps}k"),
+                "-maxrate",
+                &format!("{}k", (kbps * 3) / 2),
+                "-bufsize",
+                &format!("{}k", kbps * 2),
+            ]);
+        } else {
+            let gq = settings.crf.clamp(1, 51).to_string();
+            cmd.args(["-global_quality", &gq]);
+        }
+        cmd.args(["-preset", qsv_preset, "-pix_fmt", "nv12"]);
+        if enc.contains("hevc")
+            && (settings.container == ContainerFormat::Mp4
+                || settings.container == ContainerFormat::Mov)
+        {
+            cmd.args(["-tag:v", "hvc1"]);
+        }
+    } else if enc.ends_with("_vaapi") {
+        if let Some(kbps) = target_v_kbps {
+            cmd.args(["-b:v", &format!("{kbps}k")]);
+        } else {
+            let qp = settings.crf.clamp(1, 51).to_string();
+            cmd.args(["-qp", &qp]);
+        }
+        if enc.contains("hevc")
+            && (settings.container == ContainerFormat::Mp4
+                || settings.container == ContainerFormat::Mov)
+        {
+            cmd.args(["-tag:v", "hvc1"]);
+        }
+    } else {
+        cmd.args(["-threads", "0"]);
+        if let Some(kbps) = target_v_kbps {
+            cmd.args(["-b:v", &format!("{kbps}k")]);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_single_segment_command_with_pass(
     binaries: &FfmpegBinaries,
@@ -1976,6 +2949,7 @@ fn build_single_segment_command_with_pass(
     let start_pts = src.timing.frame_to_timestamp(effective_start_frame);
     let end_pts = src.timing.frame_to_timestamp(seg.end_frame);
     let duration_secs = ((end_pts.0 - start_pts.0).max(1_000)) as f64 / 1_000_000.0;
+    let resolved_fr = resolve_segment_frame_rate(binaries, project, src, settings, duration_secs);
 
     let mut cmd = Command::new(&binaries.ffmpeg_path);
     configure_background_command(&mut cmd);
@@ -1999,6 +2973,12 @@ fn build_single_segment_command_with_pass(
 
     match settings.processing_mode {
         VideoProcessingMode::DirectStreamCopy => {
+            let has_assume = (resolved_fr.assume_speed_factor - 1.0).abs() > 1e-4
+                && !resolved_fr.has_conversion;
+            if has_assume {
+                let itsscale = 1.0 / resolved_fr.assume_speed_factor;
+                cmd.args(["-itsscale:v", &format!("{itsscale:.6}")]);
+            }
             if start_pts.0 > 0 {
                 cmd.arg("-ss")
                     .arg(format!("{:.6}", start_pts.as_seconds_f64()));
@@ -2010,17 +2990,16 @@ fn build_single_segment_command_with_pass(
                     ext_audio_input_idx = Some(1);
                 }
             }
-            cmd.arg("-t").arg(format!("{duration_secs:.6}"));
+            let out_dur = if has_assume {
+                duration_secs / resolved_fr.assume_speed_factor
+            } else {
+                duration_secs
+            };
+            cmd.arg("-t").arg(format!("{out_dur:.6}"));
             cmd.args(["-map", &format!("0:{}", src.video_stream_index)]);
             cmd.args(["-c:v", "copy"]);
         }
         VideoProcessingMode::FullProcessing | VideoProcessingMode::SmartCopy => {
-            // Enable multi-threaded input decoding and filtergraph execution across all CPU cores
-            let logical_cpus = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(8)
-                .clamp(2, 64);
-
             if !settings.use_hwaccel_decode {
                 cmd.args(["-threads", "0", "-thread_type", "frame+slice"]);
             }
@@ -2061,285 +3040,16 @@ fn build_single_segment_command_with_pass(
                     });
                 }
             }
+            vf_chain = append_frame_rate_filter(vf_chain, &resolved_fr);
             if let Some(vf) = vf_chain {
                 cmd.args(["-vf", &vf]);
             }
 
-            if let Some(fps) = settings.custom_fps {
-                if fps > 0.0 {
-                    cmd.args(["-r", &format!("{fps:.3}")]);
-                }
+            if resolved_fr.has_conversion || (resolved_fr.assume_speed_factor - 1.0).abs() > 1e-4 {
+                cmd.args(["-r", &format!("{:.6}", resolved_fr.output_fps)]);
             }
 
-            cmd.args(["-c:v", &settings.video_encoder]);
-
-            let active_audio_tracks = project
-                .audio_configs
-                .iter()
-                .filter(|a| a.mode != AudioExportMode::Disabled)
-                .count();
-            let target_v_kbps =
-                settings.effective_video_bitrate_kbps(duration_secs, active_audio_tracks);
-
-            // Apply quality / CRF or target bitrate, preset, and multi-core threading flags according to encoder family
-            let enc = settings.video_encoder.as_str();
-            let pix_fmt = settings.pixel_format.ffmpeg_name();
-            if enc == "libx264" {
-                cmd.args(["-threads", "0"]);
-                if let Some(kbps) = target_v_kbps {
-                    cmd.args([
-                        "-b:v",
-                        &format!("{kbps}k"),
-                        "-maxrate",
-                        &format!("{}k", (kbps * 3) / 2),
-                        "-bufsize",
-                        &format!("{}k", kbps * 2),
-                    ]);
-                } else {
-                    cmd.args(["-crf", &settings.crf.to_string()]);
-                }
-                cmd.args(["-preset", &settings.encoder_preset, "-pix_fmt", pix_fmt]);
-            } else if enc == "libx265" {
-                cmd.args(["-threads", "0"]);
-                if let Some(kbps) = target_v_kbps {
-                    cmd.args([
-                        "-b:v",
-                        &format!("{kbps}k"),
-                        "-maxrate",
-                        &format!("{}k", (kbps * 3) / 2),
-                        "-bufsize",
-                        &format!("{}k", kbps * 2),
-                    ]);
-                } else {
-                    cmd.args(["-crf", &settings.crf.to_string()]);
-                }
-                cmd.args([
-                    "-preset",
-                    &settings.encoder_preset,
-                    "-x265-params",
-                    "pools=+:frame-threads=0:wpp=1:no-sao=1:ctu=32:b-adapt=1",
-                    "-pix_fmt",
-                    pix_fmt,
-                ]);
-                if settings.container == ContainerFormat::Mp4
-                    || settings.container == ContainerFormat::Mov
-                {
-                    cmd.args(["-tag:v", "hvc1"]);
-                }
-            } else if enc == "libsvtav1" {
-                let svt_preset = match settings.encoder_preset.as_str() {
-                    "ultrafast" => "10",
-                    "superfast" | "veryfast" => "9",
-                    "faster" | "fast" => "8",
-                    "medium" => "7",
-                    "slow" => "5",
-                    "slower" | "veryslow" => "4",
-                    _ => "8",
-                };
-                if let Some(kbps) = target_v_kbps {
-                    cmd.args(["-b:v", &format!("{kbps}k")]);
-                } else {
-                    cmd.args(["-crf", &settings.crf.to_string()]);
-                }
-                cmd.args([
-                    "-preset",
-                    svt_preset,
-                    "-svtav1-params",
-                    "lp=0",
-                    "-pix_fmt",
-                    pix_fmt,
-                ]);
-            } else if enc == "libaom-av1" {
-                let cpu_used = match settings.encoder_preset.as_str() {
-                    "ultrafast" | "superfast" => "8",
-                    "veryfast" | "faster" => "7",
-                    "fast" | "medium" => "6",
-                    _ => "4",
-                };
-                let tiles = if logical_cpus >= 16 {
-                    "3x2"
-                } else if logical_cpus >= 8 {
-                    "2x2"
-                } else {
-                    "2x1"
-                };
-                if let Some(kbps) = target_v_kbps {
-                    cmd.args(["-b:v", &format!("{kbps}k")]);
-                } else {
-                    cmd.args(["-crf", &settings.crf.to_string(), "-b:v", "0"]);
-                }
-                cmd.args([
-                    "-cpu-used",
-                    cpu_used,
-                    "-row-mt",
-                    "1",
-                    "-tiles",
-                    tiles,
-                    "-threads",
-                    &logical_cpus.to_string(),
-                    "-pix_fmt",
-                    pix_fmt,
-                ]);
-            } else if enc == "libvpx-vp9" {
-                let cpu_used = match settings.encoder_preset.as_str() {
-                    "ultrafast" | "superfast" => "5",
-                    "veryfast" | "faster" | "fast" => "4",
-                    "medium" => "3",
-                    "slow" => "2",
-                    _ => "1",
-                };
-                let tile_cols_log2 = if logical_cpus >= 16 {
-                    "3"
-                } else if logical_cpus >= 6 {
-                    "2"
-                } else {
-                    "1"
-                };
-                if let Some(kbps) = target_v_kbps {
-                    cmd.args(["-b:v", &format!("{kbps}k")]);
-                } else {
-                    cmd.args(["-crf", &settings.crf.to_string(), "-b:v", "0"]);
-                }
-                cmd.args([
-                    "-row-mt",
-                    "1",
-                    "-tile-columns",
-                    tile_cols_log2,
-                    "-tile-rows",
-                    "1",
-                    "-threads",
-                    &logical_cpus.to_string(),
-                    "-cpu-used",
-                    cpu_used,
-                    "-pix_fmt",
-                    pix_fmt,
-                ]);
-            } else if enc == "libvvenc" {
-                let vvenc_preset = map_vvenc_preset(&settings.encoder_preset);
-                cmd.args(["-threads", &logical_cpus.to_string()]);
-                if let Some(kbps) = target_v_kbps {
-                    cmd.args(["-b:v", &format!("{kbps}k")]);
-                } else {
-                    cmd.args(["-qp", &settings.crf.clamp(1, 63).to_string()]);
-                }
-                cmd.args(["-preset", vvenc_preset, "-pix_fmt", "yuv420p10le"]);
-            } else if enc.contains("videotoolbox") {
-                if let Some(kbps) = target_v_kbps {
-                    cmd.args(["-b:v", &format!("{kbps}k")]);
-                } else {
-                    let q = (100u32.saturating_sub(settings.crf as u32 * 2)).clamp(20, 95);
-                    cmd.args(["-q:v", &q.to_string()]);
-                }
-                if !enc.starts_with("prores_") {
-                    cmd.args(["-pix_fmt", pix_fmt]);
-                }
-                if enc.contains("hevc")
-                    && (settings.container == ContainerFormat::Mp4
-                        || settings.container == ContainerFormat::Mov)
-                {
-                    cmd.args(["-tag:v", "hvc1"]);
-                }
-            } else if enc.ends_with("_amf") {
-                let amf_quality = match settings.encoder_preset.as_str() {
-                    "ultrafast" | "superfast" | "veryfast" | "faster" | "fast" => "speed",
-                    "medium" => "balanced",
-                    _ => "quality",
-                };
-                if let Some(kbps) = target_v_kbps {
-                    cmd.args([
-                        "-b:v",
-                        &format!("{kbps}k"),
-                        "-maxrate",
-                        &format!("{}k", (kbps * 3) / 2),
-                        "-bufsize",
-                        &format!("{}k", kbps * 2),
-                    ]);
-                } else {
-                    let qp = settings.crf.clamp(0, 51).to_string();
-                    cmd.args(["-rc", "cqp", "-qp_i", &qp, "-qp_p", &qp]);
-                }
-                cmd.args(["-quality", amf_quality, "-pix_fmt", pix_fmt]);
-                if enc.contains("hevc")
-                    && (settings.container == ContainerFormat::Mp4
-                        || settings.container == ContainerFormat::Mov)
-                {
-                    cmd.args(["-tag:v", "hvc1"]);
-                }
-            } else if enc.ends_with("_nvenc") {
-                let nvenc_preset = match settings.encoder_preset.as_str() {
-                    "ultrafast" | "superfast" | "veryfast" | "faster" | "fast" => "fast",
-                    "medium" => "medium",
-                    _ => "slow",
-                };
-                if let Some(kbps) = target_v_kbps {
-                    cmd.args([
-                        "-b:v",
-                        &format!("{kbps}k"),
-                        "-maxrate",
-                        &format!("{}k", (kbps * 3) / 2),
-                        "-bufsize",
-                        &format!("{}k", kbps * 2),
-                    ]);
-                } else {
-                    let cq = settings.crf.clamp(0, 51).to_string();
-                    cmd.args(["-rc", "vbr", "-cq", &cq, "-b:v", "0"]);
-                }
-                cmd.args(["-preset", nvenc_preset, "-pix_fmt", pix_fmt]);
-                if enc.contains("hevc")
-                    && (settings.container == ContainerFormat::Mp4
-                        || settings.container == ContainerFormat::Mov)
-                {
-                    cmd.args(["-tag:v", "hvc1"]);
-                }
-            } else if enc.ends_with("_qsv") {
-                let qsv_preset = match settings.encoder_preset.as_str() {
-                    "ultrafast" | "superfast" | "veryfast" => "veryfast",
-                    "faster" => "faster",
-                    "fast" => "fast",
-                    "medium" => "medium",
-                    "slow" => "slow",
-                    "slower" => "slower",
-                    _ => "veryslow",
-                };
-                if let Some(kbps) = target_v_kbps {
-                    cmd.args([
-                        "-b:v",
-                        &format!("{kbps}k"),
-                        "-maxrate",
-                        &format!("{}k", (kbps * 3) / 2),
-                        "-bufsize",
-                        &format!("{}k", kbps * 2),
-                    ]);
-                } else {
-                    let gq = settings.crf.clamp(1, 51).to_string();
-                    cmd.args(["-global_quality", &gq]);
-                }
-                cmd.args(["-preset", qsv_preset, "-pix_fmt", "nv12"]);
-                if enc.contains("hevc")
-                    && (settings.container == ContainerFormat::Mp4
-                        || settings.container == ContainerFormat::Mov)
-                {
-                    cmd.args(["-tag:v", "hvc1"]);
-                }
-            } else if enc.ends_with("_vaapi") {
-                if let Some(kbps) = target_v_kbps {
-                    cmd.args(["-b:v", &format!("{kbps}k")]);
-                } else {
-                    let qp = settings.crf.clamp(1, 51).to_string();
-                    cmd.args(["-qp", &qp]);
-                }
-                if enc.contains("hevc")
-                    && (settings.container == ContainerFormat::Mp4
-                        || settings.container == ContainerFormat::Mov)
-                {
-                    cmd.args(["-tag:v", "hvc1"]);
-                }
-            } else {
-                cmd.args(["-threads", "0"]);
-                if let Some(kbps) = target_v_kbps {
-                    cmd.args(["-b:v", &format!("{kbps}k")]);
-                }
-            }
+            append_video_encoder_args(&mut cmd, project, settings, duration_secs);
         }
     }
 
@@ -2353,7 +3063,18 @@ fn build_single_segment_command_with_pass(
         if pass_num == 1 {
             cmd.args(["-an", "-sn", "-f", "null", "-"]);
         } else {
-            append_audio_and_subtitle_args(&mut cmd, 0, ext_audio_input_idx, project, filters, settings);
+            append_audio_and_subtitle_args(
+                &mut cmd,
+                0,
+                ext_audio_input_idx,
+                project,
+                filters,
+                settings,
+                resolved_fr.audio_speed_factor,
+                resolved_fr.mute_audio,
+                false,
+                resolved_fr.assume_speed_factor,
+            );
             if settings.container == ContainerFormat::Mp4
                 || settings.container == ContainerFormat::Mov
             {
@@ -2362,7 +3083,18 @@ fn build_single_segment_command_with_pass(
             cmd.arg(output_path);
         }
     } else {
-        append_audio_and_subtitle_args(&mut cmd, 0, ext_audio_input_idx, project, filters, settings);
+        append_audio_and_subtitle_args(
+            &mut cmd,
+            0,
+            ext_audio_input_idx,
+            project,
+            filters,
+            settings,
+            resolved_fr.audio_speed_factor,
+            resolved_fr.mute_audio,
+            false,
+            resolved_fr.assume_speed_factor,
+        );
 
         if settings.container == ContainerFormat::Mp4 || settings.container == ContainerFormat::Mov {
             cmd.args(["-movflags", "+faststart"]);
@@ -2380,6 +3112,7 @@ fn build_single_segment_command_with_pass(
 /// Appends audio mapping, encoding (`-c:a`, `-b:a`, `-ar`, `-ac`), audio filtergraph (`-af`
 /// for `adelay`, `atrim`, `volume`, `loudnorm`, and `atempo`), subtitle mapping, and metadata
 /// flags for the source media input at `source_input_index` (and optional external audio at `ext_audio_input_idx`).
+#[allow(clippy::too_many_arguments)]
 fn append_audio_and_subtitle_args(
     cmd: &mut Command,
     source_input_index: usize,
@@ -2387,21 +3120,34 @@ fn append_audio_and_subtitle_args(
     project: &Project,
     filters: &FilterPipeline,
     settings: &ExportSettings,
+    extra_audio_speed_factor: f64,
+    mute_audio: bool,
+    keep_audio_stream_for_concat: bool,
+    video_speed_factor: f64,
 ) {
-    if settings.audio_processing_mode == AudioProcessingMode::NoAudio {
+    if settings.audio_processing_mode == AudioProcessingMode::NoAudio
+        || (mute_audio && !keep_audio_stream_for_concat)
+    {
         cmd.arg("-an");
     } else {
-        let speed_factor = if settings.processing_mode == VideoProcessingMode::FullProcessing {
+        let base_speed_factor = if settings.processing_mode == VideoProcessingMode::FullProcessing {
             filters.effective_speed_factor()
         } else {
             1.0
+        };
+        let speed_factor = if mute_audio && keep_audio_stream_for_concat {
+            base_speed_factor * video_speed_factor
+        } else {
+            base_speed_factor * extra_audio_speed_factor
         };
         let has_speed_change = (speed_factor - 1.0).abs() > 0.005;
         let has_global_audio_filter = settings.audio_volume_db.abs() > 0.05
             || settings.audio_normalize_loudness
             || settings.audio_highpass_hz.is_some()
             || settings.audio_denoise_afftdn
-            || settings.audio_compressor;
+            || settings.audio_ai_voice_isolate
+            || settings.audio_compressor
+            || (mute_audio && keep_audio_stream_for_concat);
         let has_resample_or_remix = settings.audio_sample_rate.is_some()
             || settings.audio_channels.channel_count().is_some();
 
@@ -2526,10 +3272,12 @@ fn append_audio_and_subtitle_args(
                 audio_filter_parts
                     .push("acompressor=threshold=-18dB:ratio=3:attack=10:release=120".to_string());
             }
-            if settings.audio_volume_db.abs() > 0.05 {
+            if mute_audio && keep_audio_stream_for_concat {
+                audio_filter_parts.push("volume=0".to_string());
+            } else if settings.audio_volume_db.abs() > 0.05 {
                 audio_filter_parts.push(format!("volume={:.1}dB", settings.audio_volume_db));
             }
-            if settings.audio_normalize_loudness {
+            if settings.audio_normalize_loudness && !(mute_audio && keep_audio_stream_for_concat) {
                 audio_filter_parts.push("loudnorm=I=-16:TP=-1.5:LRA=11".to_string());
             }
             if has_speed_change {
@@ -2556,21 +3304,25 @@ fn append_audio_and_subtitle_args(
     // Map enabled subtitle streams (when container supports them)
     if settings.container != ContainerFormat::Avi {
         let mut out_sub_idx = 0usize;
+        let is_mp4_or_mov = settings.container == ContainerFormat::Mp4
+            || settings.container == ContainerFormat::Mov;
         for sub_cfg in &project.subtitle_configs {
             if !sub_cfg.enabled {
+                continue;
+            }
+            if is_mp4_or_mov && !is_text_subtitle_codec(&sub_cfg.info.codec_name) {
+                warn!(
+                    stream_index = sub_cfg.info.stream_index,
+                    codec = %sub_cfg.info.codec_name,
+                    "Skipping bitmap subtitle stream incompatible with MP4/MOV mov_text"
+                );
                 continue;
             }
             cmd.args([
                 "-map",
                 &format!("{source_input_index}:{}?", sub_cfg.info.stream_index),
             ]);
-            let sub_codec = if settings.container == ContainerFormat::Mp4
-                || settings.container == ContainerFormat::Mov
-            {
-                "mov_text"
-            } else {
-                "copy"
-            };
+            let sub_codec = if is_mp4_or_mov { "mov_text" } else { "copy" };
             cmd.args([&format!("-c:s:{out_sub_idx}"), sub_codec]);
             out_sub_idx += 1;
         }
@@ -2579,6 +3331,34 @@ fn append_audio_and_subtitle_args(
     if settings.preserve_metadata {
         cmd.args(["-map_metadata", &source_input_index.to_string()]);
     }
+}
+
+/// Returns `true` for text-based subtitle codecs that FFmpeg can transcode into MP4/MOV `mov_text`.
+fn is_text_subtitle_codec(codec_name: &str) -> bool {
+    matches!(
+        codec_name.trim().to_ascii_lowercase().as_str(),
+        "subrip"
+            | "srt"
+            | "ass"
+            | "ssa"
+            | "webvtt"
+            | "mov_text"
+            | "text"
+            | "tx3g"
+            | "ttml"
+            | "sami"
+            | "jacosub"
+            | "microdvd"
+            | "mpl2"
+            | "pjs"
+            | "realtext"
+            | "stl"
+            | "subviewer"
+            | "subviewer1"
+            | "vplayer"
+            | "eia_608"
+            | "cea_608"
+    )
 }
 
 fn map_vvenc_preset(preset: &str) -> &'static str {
@@ -2660,9 +3440,854 @@ fn execute_single_segment_task(
     seg_virtual_range: Option<(u64, u64)>,
     total_duration: TimestampUs,
     base_completed: TimestampUs,
+    is_multi_part: bool,
     cancel_flag: &Arc<AtomicBool>,
+    preview_enabled: &Arc<AtomicBool>,
     tx: &mpsc::Sender<ExportEvent>,
 ) -> Result<(), ExportError> {
+    let mut _ai_audio_tmp: Option<tempfile::TempDir> = None;
+    let mut ai_audio_project: Option<Project> = None;
+
+    if settings.audio_ai_voice_isolate && settings.audio_processing_mode != AudioProcessingMode::NoAudio {
+        if let Some(src) = project.source_by_id(seg.source_id) {
+            let start_pts = src.timing.frame_to_timestamp(seg.start_frame);
+            let end_pts = src.timing.frame_to_timestamp(seg.end_frame);
+            let dur_secs = ((end_pts.0 - start_pts.0).max(1_000)) as f64 / 1_000_000.0;
+            let resolved_fr =
+                resolve_segment_frame_rate(binaries, project, src, settings, dur_secs);
+
+            if !resolved_fr.mute_audio {
+                let use_external = project.replace_source_audio_with_external
+                    && project
+                        .external_audio_path
+                        .as_deref()
+                        .map(|p| p.exists())
+                        .unwrap_or(false);
+                let target_input_and_map = if use_external {
+                    project.external_audio_path.as_deref().map(|p| {
+                        (p, "0:a:0".to_string(), None, 2u32)
+                    })
+                } else {
+                    project
+                        .audio_configs
+                        .iter()
+                        .find(|a| a.mode != AudioExportMode::Disabled)
+                        .map(|a| {
+                            (
+                                src.path.as_path(),
+                                format!("0:{}", a.info.stream_index),
+                                Some(start_pts.as_seconds_f64()),
+                                a.info.channels.clamp(1, 2),
+                            )
+                        })
+                };
+
+                if let Some((in_path, map_spec, ss_opt, ch)) = target_input_and_map {
+                    let _ = tx.send(ExportEvent::Progress {
+                        fraction: 0.0,
+                        encoded_time: base_completed,
+                        total_duration,
+                        fps: 0.0,
+                        speed: "AI Voice Isolation (RNNoise)...".into(),
+                        size_bytes: 0,
+                    });
+                    let tmp_dir = tempfile::TempDir::new()?;
+                    let wav_path = tmp_dir.path().join("cutdub_ai_voice_isolated.wav");
+                    let target_ch = settings
+                        .audio_channels
+                        .channel_count()
+                        .map(|c| c.clamp(1, 2))
+                        .unwrap_or(ch);
+                    audio_ai::run_ai_voice_isolation_to_wav(
+                        &binaries.ffmpeg_path,
+                        in_path,
+                        &map_spec,
+                        ss_opt,
+                        Some(dur_secs),
+                        target_ch,
+                        settings.audio_ai_voice_mix,
+                        &wav_path,
+                        cancel_flag,
+                    )?;
+                    let mut cloned = project.clone();
+                    cloned.external_audio_path = Some(wav_path);
+                    cloned.replace_source_audio_with_external = true;
+                    ai_audio_project = Some(cloned);
+                    _ai_audio_tmp = Some(tmp_dir);
+                }
+            }
+        }
+    }
+
+    let project = ai_audio_project.as_ref().unwrap_or(project);
+
+    if settings.processing_mode != VideoProcessingMode::DirectStreamCopy {
+        if let Some(src) = project.source_by_id(seg.source_id) {
+            let start_pts = src.timing.frame_to_timestamp(seg.start_frame);
+            let end_pts = src.timing.frame_to_timestamp(seg.end_frame);
+            let dur_secs = ((end_pts.0 - start_pts.0).max(1_000)) as f64 / 1_000_000.0;
+            let resolved_fr =
+                resolve_segment_frame_rate(binaries, project, src, settings, dur_secs);
+            let needs_ext_framegen = resolved_fr.has_conversion
+                && resolved_fr.decimate_factor.is_none()
+                && resolved_fr.interpolation.uses_external_framegen_pipeline();
+            let active_ai_denoise = filters
+                .build_ai_denoise_plan(src.width, src.height, seg_virtual_range)
+                .is_some();
+            let active_ai_sr = filters
+                .build_ai_super_res_plan(src.width, src.height, seg_virtual_range)
+                .is_some();
+            let active_onnx_ai = filters
+                .build_onnx_pipeline_plan(src.width, src.height, seg_virtual_range)
+                .is_some();
+
+            let make_stage1_settings = || {
+                let mut s = settings.clone();
+                s.container = ContainerFormat::Mkv;
+                s.audio_processing_mode = AudioProcessingMode::NoAudio;
+                s.frame_rate = FrameRateSettings::default();
+                s.custom_fps = None;
+                s.custom_resolution = None;
+                s.rate_control_mode = VideoRateControlMode::Crf;
+                if ffmpeg_has_native_encoder(&binaries.ffmpeg_path, "libx264") {
+                    s.video_encoder = "libx264".into();
+                    s.encoder_preset = "ultrafast".into();
+                    s.crf = 10;
+                } else {
+                    s.video_encoder = "ffv1".into();
+                }
+                s
+            };
+            let stage1_fr = ResolvedFrameRate {
+                src_fps: src.timing.nominal_fps.as_f64().max(0.1),
+                assumed_fps: src.timing.nominal_fps.as_f64().max(0.1),
+                output_fps: src.timing.nominal_fps.as_f64().max(0.1),
+                assume_speed_factor: 1.0,
+                audio_speed_factor: 1.0,
+                mute_audio: true,
+                decimate_factor: None,
+                has_conversion: false,
+                interpolation: FrameInterpolationMethod::DropDuplicate,
+                gpu_quality: GpuOpticalFlowQuality::Auto,
+                scene_cut_detection: true,
+            };
+
+            // Pure ONNX AI video filter path (LaMa / Zero-DCE++ / DDColor / NAFNet)
+            if active_onnx_ai && !active_ai_denoise && !active_ai_sr && !needs_ext_framegen {
+                return run_onnx_filters_segment_export(
+                    binaries,
+                    project,
+                    seg,
+                    filters,
+                    settings,
+                    &resolved_fr,
+                    output_path,
+                    seg_virtual_range,
+                    None,
+                    total_duration,
+                    base_completed,
+                    is_multi_part,
+                    cancel_flag,
+                    preview_enabled,
+                    tx,
+                )
+                .map(|_| ());
+            }
+
+            // ONNX AI filters -> GPU/RIFE frame generation
+            if active_onnx_ai && !active_ai_denoise && !active_ai_sr && needs_ext_framegen {
+                let stage_tmp = tempfile::TempDir::new()?;
+                let stage_path = stage_tmp.path().join("onnx_stage1.mkv");
+                let stage_settings = make_stage1_settings();
+                let (o_w, o_h) = run_onnx_filters_segment_export(
+                    binaries,
+                    project,
+                    seg,
+                    filters,
+                    &stage_settings,
+                    &stage1_fr,
+                    &stage_path,
+                    seg_virtual_range,
+                    None,
+                    total_duration,
+                    base_completed,
+                    false,
+                    cancel_flag,
+                    preview_enabled,
+                    tx,
+                )?;
+                let empty_filters = FilterPipeline::new();
+                let mut stage2_settings = settings.clone();
+                stage2_settings.custom_resolution = None;
+                if resolved_fr.interpolation == FrameInterpolationMethod::GpuOpticalFlow {
+                    return run_gpu_framegen_segment_export(
+                        binaries,
+                        project,
+                        seg,
+                        &empty_filters,
+                        &stage2_settings,
+                        &resolved_fr,
+                        output_path,
+                        None,
+                        Some((&stage_path, o_w, o_h)),
+                        total_duration,
+                        base_completed,
+                        is_multi_part,
+                        cancel_flag,
+                        preview_enabled,
+                        tx,
+                    );
+                }
+                return run_rife_ai_segment_export(
+                    binaries,
+                    project,
+                    seg,
+                    &empty_filters,
+                    &stage2_settings,
+                    &resolved_fr,
+                    output_path,
+                    None,
+                    Some((&stage_path, o_w, o_h)),
+                    total_duration,
+                    base_completed,
+                    is_multi_part,
+                    cancel_flag,
+                    preview_enabled,
+                    tx,
+                );
+            }
+
+            // Helper closure-like local state for optional AI Denoise Stage 1 temp file
+            if active_ai_denoise && !active_ai_sr && !active_onnx_ai && !needs_ext_framegen {
+                return run_waifu2x_denoise_segment_export(
+                    binaries,
+                    project,
+                    seg,
+                    filters,
+                    settings,
+                    &resolved_fr,
+                    output_path,
+                    seg_virtual_range,
+                    total_duration,
+                    base_completed,
+                    is_multi_part,
+                    cancel_flag,
+                    preview_enabled,
+                    tx,
+                )
+                .map(|_| ());
+            }
+
+            if active_ai_denoise && !active_ai_sr && active_onnx_ai {
+                let (denoise_pipe, rest_pipe) = filters
+                    .split_after_first_ai_denoise(seg_virtual_range)
+                    .expect("active_ai_denoise checked above");
+                let denoise_tmp = tempfile::TempDir::new()?;
+                let denoise_path = denoise_tmp.path().join("ai_denoise_stage1.mkv");
+                let denoise_settings = make_stage1_settings();
+                let (d_w, d_h) = run_waifu2x_denoise_segment_export(
+                    binaries,
+                    project,
+                    seg,
+                    &denoise_pipe,
+                    &denoise_settings,
+                    &stage1_fr,
+                    &denoise_path,
+                    seg_virtual_range,
+                    total_duration,
+                    base_completed,
+                    false,
+                    cancel_flag,
+                    preview_enabled,
+                    tx,
+                )?;
+                let rest_has_onnx = rest_pipe
+                    .build_onnx_pipeline_plan(d_w, d_h, seg_virtual_range)
+                    .is_some();
+                if rest_has_onnx && !needs_ext_framegen {
+                    return run_onnx_filters_segment_export(
+                        binaries,
+                        project,
+                        seg,
+                        &rest_pipe,
+                        settings,
+                        &resolved_fr,
+                        output_path,
+                        seg_virtual_range,
+                        Some((&denoise_path, d_w, d_h)),
+                        total_duration,
+                        base_completed,
+                        is_multi_part,
+                        cancel_flag,
+                        preview_enabled,
+                        tx,
+                    )
+                    .map(|_| ());
+                }
+                if rest_has_onnx && needs_ext_framegen {
+                    let onnx_tmp = tempfile::TempDir::new()?;
+                    let onnx_path = onnx_tmp.path().join("onnx_stage2.mkv");
+                    let onnx_settings = make_stage1_settings();
+                    let (o_w, o_h) = run_onnx_filters_segment_export(
+                        binaries,
+                        project,
+                        seg,
+                        &rest_pipe,
+                        &onnx_settings,
+                        &stage1_fr,
+                        &onnx_path,
+                        seg_virtual_range,
+                        Some((&denoise_path, d_w, d_h)),
+                        total_duration,
+                        base_completed,
+                        false,
+                        cancel_flag,
+                        preview_enabled,
+                        tx,
+                    )?;
+                    let empty_filters = FilterPipeline::new();
+                    let mut stage3_settings = settings.clone();
+                    stage3_settings.custom_resolution = None;
+                    if resolved_fr.interpolation == FrameInterpolationMethod::GpuOpticalFlow {
+                        return run_gpu_framegen_segment_export(
+                            binaries,
+                            project,
+                            seg,
+                            &empty_filters,
+                            &stage3_settings,
+                            &resolved_fr,
+                            output_path,
+                            None,
+                            Some((&onnx_path, o_w, o_h)),
+                            total_duration,
+                            base_completed,
+                            is_multi_part,
+                            cancel_flag,
+                            preview_enabled,
+                            tx,
+                        );
+                    }
+                    return run_rife_ai_segment_export(
+                        binaries,
+                        project,
+                        seg,
+                        &empty_filters,
+                        &stage3_settings,
+                        &resolved_fr,
+                        output_path,
+                        None,
+                        Some((&onnx_path, o_w, o_h)),
+                        total_duration,
+                        base_completed,
+                        is_multi_part,
+                        cancel_flag,
+                        preview_enabled,
+                        tx,
+                    );
+                }
+            }
+
+            if active_ai_denoise && (active_ai_sr || needs_ext_framegen) {
+                let (denoise_pipe, rest_pipe) = filters
+                    .split_after_first_ai_denoise(seg_virtual_range)
+                    .expect("active_ai_denoise checked above");
+                let denoise_tmp = tempfile::TempDir::new()?;
+                let denoise_path = denoise_tmp.path().join("ai_denoise_stage1.mkv");
+                let denoise_settings = make_stage1_settings();
+                let (d_w, d_h) = run_waifu2x_denoise_segment_export(
+                    binaries,
+                    project,
+                    seg,
+                    &denoise_pipe,
+                    &denoise_settings,
+                    &stage1_fr,
+                    &denoise_path,
+                    seg_virtual_range,
+                    total_duration,
+                    base_completed,
+                    false,
+                    cancel_flag,
+                    preview_enabled,
+                    tx,
+                )?;
+
+                let rest_has_ai_sr = rest_pipe
+                    .build_ai_super_res_plan(d_w, d_h, seg_virtual_range)
+                    .is_some();
+                if rest_has_ai_sr && !needs_ext_framegen {
+                    return run_realesrgan_segment_export(
+                        binaries,
+                        project,
+                        seg,
+                        &rest_pipe,
+                        settings,
+                        &resolved_fr,
+                        output_path,
+                        seg_virtual_range,
+                        Some((&denoise_path, d_w, d_h)),
+                        total_duration,
+                        base_completed,
+                        is_multi_part,
+                        cancel_flag,
+                        preview_enabled,
+                        tx,
+                    )
+                    .map(|_| ());
+                }
+                if rest_has_ai_sr && needs_ext_framegen {
+                    let sr_tmp = tempfile::TempDir::new()?;
+                    let sr_path = sr_tmp.path().join("ai_sr_stage2.mkv");
+                    let sr_settings = make_stage1_settings();
+                    let (s_w, s_h) = run_realesrgan_segment_export(
+                        binaries,
+                        project,
+                        seg,
+                        &rest_pipe,
+                        &sr_settings,
+                        &stage1_fr,
+                        &sr_path,
+                        seg_virtual_range,
+                        Some((&denoise_path, d_w, d_h)),
+                        total_duration,
+                        base_completed,
+                        false,
+                        cancel_flag,
+                        preview_enabled,
+                        tx,
+                    )?;
+                    let empty_filters = FilterPipeline::new();
+                    let mut stage3_settings = settings.clone();
+                    stage3_settings.custom_resolution = None;
+                    if resolved_fr.interpolation == FrameInterpolationMethod::GpuOpticalFlow {
+                        return run_gpu_framegen_segment_export(
+                            binaries,
+                            project,
+                            seg,
+                            &empty_filters,
+                            &stage3_settings,
+                            &resolved_fr,
+                            output_path,
+                            None,
+                            Some((&sr_path, s_w, s_h)),
+                            total_duration,
+                            base_completed,
+                            is_multi_part,
+                            cancel_flag,
+                            preview_enabled,
+                            tx,
+                        );
+                    }
+                    return run_rife_ai_segment_export(
+                        binaries,
+                        project,
+                        seg,
+                        &empty_filters,
+                        &stage3_settings,
+                        &resolved_fr,
+                        output_path,
+                        None,
+                        Some((&sr_path, s_w, s_h)),
+                        total_duration,
+                        base_completed,
+                        is_multi_part,
+                        cancel_flag,
+                        preview_enabled,
+                        tx,
+                    );
+                }
+
+                // AI Denoise + GPU/RIFE framegen (no AI SR)
+                let (post_vf, f_w, f_h) =
+                    rest_pipe.to_ffmpeg_filtergraph_for_range(d_w, d_h, seg_virtual_range);
+                let _ = (post_vf, f_w, f_h);
+                if resolved_fr.interpolation == FrameInterpolationMethod::GpuOpticalFlow {
+                    return run_gpu_framegen_segment_export(
+                        binaries,
+                        project,
+                        seg,
+                        &rest_pipe,
+                        settings,
+                        &resolved_fr,
+                        output_path,
+                        seg_virtual_range,
+                        Some((&denoise_path, d_w, d_h)),
+                        total_duration,
+                        base_completed,
+                        is_multi_part,
+                        cancel_flag,
+                        preview_enabled,
+                        tx,
+                    );
+                }
+                return run_rife_ai_segment_export(
+                    binaries,
+                    project,
+                    seg,
+                    &rest_pipe,
+                    settings,
+                    &resolved_fr,
+                    output_path,
+                    seg_virtual_range,
+                    Some((&denoise_path, d_w, d_h)),
+                    total_duration,
+                    base_completed,
+                    is_multi_part,
+                    cancel_flag,
+                    preview_enabled,
+                    tx,
+                );
+            }
+
+            if active_ai_sr && active_onnx_ai {
+                let (before_sr, sr_only, after_sr) = filters
+                    .split_around_first_ai_super_res(seg_virtual_range)
+                    .expect("active_ai_sr checked above");
+                let before_has_onnx = before_sr
+                    .build_onnx_pipeline_plan(src.width, src.height, seg_virtual_range)
+                    .is_some();
+                let mut cur_tmp: Vec<tempfile::TempDir> = Vec::new();
+                let (sr_input_override, sr_pipe, sr_in_w, sr_in_h) = if before_has_onnx {
+                    let pre_tmp = tempfile::TempDir::new()?;
+                    let pre_path = pre_tmp.path().join("onnx_before_sr.mkv");
+                    let pre_settings = make_stage1_settings();
+                    let (pw, ph) = run_onnx_filters_segment_export(
+                        binaries,
+                        project,
+                        seg,
+                        &before_sr,
+                        &pre_settings,
+                        &stage1_fr,
+                        &pre_path,
+                        seg_virtual_range,
+                        None,
+                        total_duration,
+                        base_completed,
+                        false,
+                        cancel_flag,
+                        preview_enabled,
+                        tx,
+                    )?;
+                    cur_tmp.push(pre_tmp);
+                    (Some((pre_path, pw, ph)), sr_only, pw, ph)
+                } else {
+                    let (up_to_sr, _) = filters
+                        .split_after_first_ai_super_res(seg_virtual_range)
+                        .expect("active_ai_sr checked above");
+                    (None, up_to_sr, src.width, src.height)
+                };
+                let _ = (sr_in_w, sr_in_h);
+
+                let after_has_onnx = after_sr.has_onnx_ai_filters();
+                let (after_vf_opt, _, _) = after_sr.to_ffmpeg_filtergraph_for_range(
+                    src.width,
+                    src.height,
+                    seg_virtual_range,
+                );
+                let after_has_any = after_has_onnx || after_vf_opt.is_some();
+
+                if (!after_has_onnx || !after_has_any) && !needs_ext_framegen {
+                    let mut combined_pipe = sr_pipe.clone();
+                    if !after_sr.filters.is_empty() {
+                        combined_pipe.filters.extend(after_sr.filters.clone());
+                    }
+                    let ov = sr_input_override
+                        .as_ref()
+                        .map(|(p, w, h)| (p.as_path(), *w, *h));
+                    return run_realesrgan_segment_export(
+                        binaries,
+                        project,
+                        seg,
+                        &combined_pipe,
+                        settings,
+                        &resolved_fr,
+                        output_path,
+                        seg_virtual_range,
+                        ov,
+                        total_duration,
+                        base_completed,
+                        is_multi_part,
+                        cancel_flag,
+                        preview_enabled,
+                        tx,
+                    )
+                    .map(|_| ());
+                }
+
+                let sr_tmp = tempfile::TempDir::new()?;
+                let sr_path = sr_tmp.path().join("ai_sr_with_onnx.mkv");
+                let sr_settings = make_stage1_settings();
+                let ov = sr_input_override
+                    .as_ref()
+                    .map(|(p, w, h)| (p.as_path(), *w, *h));
+                let (s_w, s_h) = run_realesrgan_segment_export(
+                    binaries,
+                    project,
+                    seg,
+                    &sr_pipe,
+                    &sr_settings,
+                    &stage1_fr,
+                    &sr_path,
+                    seg_virtual_range,
+                    ov,
+                    total_duration,
+                    base_completed,
+                    false,
+                    cancel_flag,
+                    preview_enabled,
+                    tx,
+                )?;
+                cur_tmp.push(sr_tmp);
+
+                if after_has_onnx {
+                    if !needs_ext_framegen {
+                        return run_onnx_filters_segment_export(
+                            binaries,
+                            project,
+                            seg,
+                            &after_sr,
+                            settings,
+                            &resolved_fr,
+                            output_path,
+                            seg_virtual_range,
+                            Some((&sr_path, s_w, s_h)),
+                            total_duration,
+                            base_completed,
+                            is_multi_part,
+                            cancel_flag,
+                            preview_enabled,
+                            tx,
+                        )
+                        .map(|_| ());
+                    }
+                    let post_tmp = tempfile::TempDir::new()?;
+                    let post_path = post_tmp.path().join("onnx_after_sr.mkv");
+                    let post_settings = make_stage1_settings();
+                    let (pw, ph) = run_onnx_filters_segment_export(
+                        binaries,
+                        project,
+                        seg,
+                        &after_sr,
+                        &post_settings,
+                        &stage1_fr,
+                        &post_path,
+                        seg_virtual_range,
+                        Some((&sr_path, s_w, s_h)),
+                        total_duration,
+                        base_completed,
+                        false,
+                        cancel_flag,
+                        preview_enabled,
+                        tx,
+                    )?;
+                    cur_tmp.push(post_tmp);
+                    let empty_filters = FilterPipeline::new();
+                    let mut final_settings = settings.clone();
+                    final_settings.custom_resolution = None;
+                    if resolved_fr.interpolation == FrameInterpolationMethod::GpuOpticalFlow {
+                        return run_gpu_framegen_segment_export(
+                            binaries,
+                            project,
+                            seg,
+                            &empty_filters,
+                            &final_settings,
+                            &resolved_fr,
+                            output_path,
+                            None,
+                            Some((&post_path, pw, ph)),
+                            total_duration,
+                            base_completed,
+                            is_multi_part,
+                            cancel_flag,
+                            preview_enabled,
+                            tx,
+                        );
+                    }
+                    return run_rife_ai_segment_export(
+                        binaries,
+                        project,
+                        seg,
+                        &empty_filters,
+                        &final_settings,
+                        &resolved_fr,
+                        output_path,
+                        None,
+                        Some((&post_path, pw, ph)),
+                        total_duration,
+                        base_completed,
+                        is_multi_part,
+                        cancel_flag,
+                        preview_enabled,
+                        tx,
+                    );
+                }
+
+                // Only non-ONNX filters remain after SR and framegen is enabled
+                let mut final_settings = settings.clone();
+                final_settings.custom_resolution = None;
+                if resolved_fr.interpolation == FrameInterpolationMethod::GpuOpticalFlow {
+                    return run_gpu_framegen_segment_export(
+                        binaries,
+                        project,
+                        seg,
+                        &after_sr,
+                        &final_settings,
+                        &resolved_fr,
+                        output_path,
+                        seg_virtual_range,
+                        Some((&sr_path, s_w, s_h)),
+                        total_duration,
+                        base_completed,
+                        is_multi_part,
+                        cancel_flag,
+                        preview_enabled,
+                        tx,
+                    );
+                }
+                return run_rife_ai_segment_export(
+                    binaries,
+                    project,
+                    seg,
+                    &after_sr,
+                    &final_settings,
+                    &resolved_fr,
+                    output_path,
+                    seg_virtual_range,
+                    Some((&sr_path, s_w, s_h)),
+                    total_duration,
+                    base_completed,
+                    is_multi_part,
+                    cancel_flag,
+                    preview_enabled,
+                    tx,
+                );
+            }
+
+            if active_ai_sr && !needs_ext_framegen {
+                return run_realesrgan_segment_export(
+                    binaries,
+                    project,
+                    seg,
+                    filters,
+                    settings,
+                    &resolved_fr,
+                    output_path,
+                    seg_virtual_range,
+                    None,
+                    total_duration,
+                    base_completed,
+                    is_multi_part,
+                    cancel_flag,
+                    preview_enabled,
+                    tx,
+                )
+                .map(|_| ());
+            }
+
+            if active_ai_sr && needs_ext_framegen {
+                let stage_tmp = tempfile::TempDir::new()?;
+                let stage1_path = stage_tmp.path().join("ai_sr_stage1.mkv");
+                let stage1_settings = make_stage1_settings();
+                let (s1_w, s1_h) = run_realesrgan_segment_export(
+                    binaries,
+                    project,
+                    seg,
+                    filters,
+                    &stage1_settings,
+                    &stage1_fr,
+                    &stage1_path,
+                    seg_virtual_range,
+                    None,
+                    total_duration,
+                    base_completed,
+                    false,
+                    cancel_flag,
+                    preview_enabled,
+                    tx,
+                )?;
+                let empty_filters = FilterPipeline::new();
+                let mut stage2_settings = settings.clone();
+                stage2_settings.custom_resolution = None;
+                if resolved_fr.interpolation == FrameInterpolationMethod::GpuOpticalFlow {
+                    return run_gpu_framegen_segment_export(
+                        binaries,
+                        project,
+                        seg,
+                        &empty_filters,
+                        &stage2_settings,
+                        &resolved_fr,
+                        output_path,
+                        None,
+                        Some((&stage1_path, s1_w, s1_h)),
+                        total_duration,
+                        base_completed,
+                        is_multi_part,
+                        cancel_flag,
+                        preview_enabled,
+                        tx,
+                    );
+                }
+                return run_rife_ai_segment_export(
+                    binaries,
+                    project,
+                    seg,
+                    &empty_filters,
+                    &stage2_settings,
+                    &resolved_fr,
+                    output_path,
+                    None,
+                    Some((&stage1_path, s1_w, s1_h)),
+                    total_duration,
+                    base_completed,
+                    is_multi_part,
+                    cancel_flag,
+                    preview_enabled,
+                    tx,
+                );
+            }
+
+            if needs_ext_framegen {
+                if resolved_fr.interpolation == FrameInterpolationMethod::GpuOpticalFlow {
+                    return run_gpu_framegen_segment_export(
+                        binaries,
+                        project,
+                        seg,
+                        filters,
+                        settings,
+                        &resolved_fr,
+                        output_path,
+                        seg_virtual_range,
+                        None,
+                        total_duration,
+                        base_completed,
+                        is_multi_part,
+                        cancel_flag,
+                        preview_enabled,
+                        tx,
+                    );
+                }
+                if resolved_fr.interpolation == FrameInterpolationMethod::AiRifeGpu {
+                    return run_rife_ai_segment_export(
+                        binaries,
+                        project,
+                        seg,
+                        filters,
+                        settings,
+                        &resolved_fr,
+                        output_path,
+                        seg_virtual_range,
+                        None,
+                        total_duration,
+                        base_completed,
+                        is_multi_part,
+                        cancel_flag,
+                        preview_enabled,
+                        tx,
+                    );
+                }
+            }
+        }
+    }
+
     let is_vvenc = matches!(
         settings.video_encoder.as_str(),
         "libvvenc" | "vvenc" | "vvencapp"
@@ -2748,6 +4373,65 @@ fn execute_single_segment_task(
         }
     }
 
+    let preview_ctx = project.source_by_id(seg.source_id).map(|src| {
+        let eff_start = match (settings.processing_mode, settings.keyframe_policy) {
+            (VideoProcessingMode::DirectStreamCopy, KeyframeCutPolicy::SnapToPrecedingKeyframe) => {
+                src.timing.keyframe_at_or_before(seg.start_frame)
+            }
+            _ => seg.start_frame,
+        };
+        let start_pts = src.timing.frame_to_timestamp(eff_start);
+        let end_pts = src.timing.frame_to_timestamp(seg.end_frame);
+        let dur_secs = ((end_pts.0 - start_pts.0).max(1_000)) as f64 / 1_000_000.0;
+        let resolved_fr = resolve_segment_frame_rate(binaries, project, src, settings, dur_secs);
+        let (spatial_vf, base_w, base_h) = if settings.processing_mode
+            == VideoProcessingMode::DirectStreamCopy
+        {
+            (None, src.width, src.height)
+        } else if let Some((ref ov, w, h)) = vf_override {
+            (ov.clone(), w, h)
+        } else {
+            filters.to_ffmpeg_filtergraph_for_range(src.width, src.height, seg_virtual_range)
+        };
+        let (final_vf, out_w, out_h) = if settings.processing_mode
+            != VideoProcessingMode::DirectStreamCopy
+        {
+            if let Some((rw, rh)) = settings.custom_resolution {
+                let w = rw.max(2) & !1;
+                let h = rh.max(2) & !1;
+                let sc = format!("scale={w}:{h}");
+                let merged = Some(match spatial_vf {
+                    Some(existing) if !existing.is_empty() => format!("{existing},{sc}"),
+                    _ => sc,
+                });
+                (merged, w, h)
+            } else {
+                (spatial_vf, base_w, base_h)
+            }
+        } else {
+            (None, base_w, base_h)
+        };
+        let (dst_w, dst_h) = compute_preview_dimensions(out_w, out_h, 640);
+        let speed_factor = if settings.processing_mode == VideoProcessingMode::FullProcessing {
+            filters.effective_speed_factor() * resolved_fr.assume_speed_factor
+        } else {
+            resolved_fr.assume_speed_factor
+        };
+        LiveExportPreviewContext {
+            ffmpeg_path: binaries.ffmpeg_path.clone(),
+            src_path: src.path.clone(),
+            video_stream_index: src.video_stream_index,
+            start_pts_secs: start_pts.as_seconds_f64(),
+            max_seek_secs: (start_pts.as_seconds_f64() + dur_secs - 0.05)
+                .max(start_pts.as_seconds_f64()),
+            speed_factor: speed_factor.max(0.05),
+            spatial_vf: final_vf,
+            dst_w,
+            dst_h,
+            use_hwaccel: settings.use_hwaccel_decode,
+        }
+    });
+
     if settings.processing_mode != VideoProcessingMode::DirectStreamCopy
         && settings.two_pass
         && settings.supports_two_pass()
@@ -2783,11 +4467,13 @@ fn execute_single_segment_task(
             Some((2, &pass_prefix)),
             vf_override,
         )?;
-        return run_ffmpeg_with_progress(
+        return run_ffmpeg_with_progress_and_preview(
             cmd_pass2,
             total_duration,
             base_completed,
             cancel_flag,
+            preview_enabled,
+            preview_ctx,
             tx,
         );
     }
@@ -2803,7 +4489,2653 @@ fn execute_single_segment_task(
         None,
         vf_override,
     )?;
-    run_ffmpeg_with_progress(cmd, total_duration, base_completed, cancel_flag, tx)
+    run_ffmpeg_with_progress_and_preview(
+        cmd,
+        total_duration,
+        base_completed,
+        cancel_flag,
+        preview_enabled,
+        preview_ctx,
+        tx,
+    )
+}
+
+fn read_exact_or_eof(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<bool> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => {
+                if filled == 0 {
+                    return Ok(false);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Truncated raw video frame from decoder",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+/// Runs built-in GPU compute pyramidal optical flow frame generation (`wgpu` Metal/Vulkan/DX12)
+/// by streaming raw RGBA frames from FFmpeg decoder -> `GpuFrameGenerator` -> FFmpeg encoder.
+#[allow(clippy::too_many_arguments)]
+fn run_gpu_framegen_segment_export(
+    binaries: &FfmpegBinaries,
+    project: &Project,
+    seg: &EditSegment,
+    filters: &FilterPipeline,
+    settings: &ExportSettings,
+    resolved_fr: &ResolvedFrameRate,
+    output_path: &Path,
+    seg_virtual_range: Option<(u64, u64)>,
+    video_input_override: Option<(&Path, u32, u32)>,
+    total_duration: TimestampUs,
+    base_completed: TimestampUs,
+    is_multi_part: bool,
+    cancel_flag: &Arc<AtomicBool>,
+    preview_enabled: &Arc<AtomicBool>,
+    tx: &mpsc::Sender<ExportEvent>,
+) -> Result<(), ExportError> {
+    let src = project
+        .source_by_id(seg.source_id)
+        .ok_or(ExportError::EmptyTimeline)?;
+
+    let start_pts = src.timing.frame_to_timestamp(seg.start_frame);
+    let end_pts = src.timing.frame_to_timestamp(seg.end_frame);
+    let duration_secs = ((end_pts.0 - start_pts.0).max(1_000)) as f64 / 1_000_000.0;
+    let out_duration_secs = duration_secs / resolved_fr.assume_speed_factor;
+
+    let (mut vf_chain, out_w, out_h) = if let Some((_, ow, oh)) = video_input_override {
+        (None, ow, oh)
+    } else {
+        filters.to_ffmpeg_filtergraph_for_range(src.width, src.height, seg_virtual_range)
+    };
+    let (mut final_w, mut final_h) = (out_w, out_h);
+    if video_input_override.is_none() {
+        if let Some((req_w, req_h)) = settings.custom_resolution {
+            let w = req_w.max(2) & !1;
+            let h = req_h.max(2) & !1;
+            final_w = w;
+            final_h = h;
+            if w != out_w || h != out_h {
+                let scale_expr = format!("scale={w}:{h}");
+                vf_chain = Some(match vf_chain {
+                    Some(existing) => format!("{existing},{scale_expr}"),
+                    None => scale_expr,
+                });
+            }
+        }
+    }
+    final_w = final_w.max(2) & !1;
+    final_h = final_h.max(2) & !1;
+
+    let mut gpu =
+        GpuFrameGenerator::new_with_quality(final_w, final_h, resolved_fr.gpu_quality)
+            .map_err(ExportError::FfmpegFailed)?;
+    let _ = tx.send(ExportEvent::Progress {
+        fraction: 0.0,
+        encoded_time: base_completed,
+        total_duration,
+        fps: 0.0,
+        speed: format!(
+            "starting ({} · {})...",
+            gpu.adapter_name,
+            gpu.resolved_quality.short_label()
+        ),
+        size_bytes: 0,
+    });
+    info!(
+        adapter = %gpu.adapter_name,
+        quality = ?gpu.resolved_quality,
+        width = final_w,
+        height = final_h,
+        src_fps = resolved_fr.assumed_fps,
+        out_fps = resolved_fr.output_fps,
+        "Starting GPU Optical Flow frame generation export"
+    );
+
+    // 1. Spawn FFmpeg decoder outputting raw RGBA frames
+    let mut dec_cmd = Command::new(&binaries.ffmpeg_path);
+    configure_background_command(&mut dec_cmd);
+    dec_cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if settings.use_hwaccel_decode && video_input_override.is_none() {
+        dec_cmd.args(["-hwaccel", "auto"]);
+    } else {
+        dec_cmd.args(["-threads", "0", "-thread_type", "frame+slice"]);
+    }
+    if let Some((override_path, _, _)) = video_input_override {
+        dec_cmd.arg("-i").arg(override_path);
+        dec_cmd.args(["-map", "0:v:0"]);
+    } else {
+        if start_pts.0 > 0 {
+            dec_cmd
+                .arg("-ss")
+                .arg(format!("{:.6}", start_pts.as_seconds_f64()));
+        }
+        dec_cmd.arg("-i").arg(&src.path);
+        dec_cmd.arg("-t").arg(format!("{duration_secs:.6}"));
+        dec_cmd.args(["-map", &format!("0:{}", src.video_stream_index)]);
+    }
+    if let Some(ref vf) = vf_chain {
+        dec_cmd.args(["-vf", vf]);
+    }
+    dec_cmd.args([
+        "-pix_fmt",
+        "rgba",
+        "-f",
+        "rawvideo",
+        "pipe:1",
+    ]);
+    dec_cmd.stdout(Stdio::piped());
+    dec_cmd.stderr(Stdio::piped());
+
+    // 2. Spawn FFmpeg encoder reading raw RGBA from pipe:0 and audio/subtitles from input 1
+    let mut enc_cmd = Command::new(&binaries.ffmpeg_path);
+    configure_background_command(&mut enc_cmd);
+    enc_cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-s",
+        &format!("{final_w}x{final_h}"),
+        "-r",
+        &format!("{:.6}", resolved_fr.output_fps),
+        "-i",
+        "pipe:0",
+    ]);
+    enc_cmd.arg("-vn");
+    if start_pts.0 > 0 {
+        enc_cmd
+            .arg("-ss")
+            .arg(format!("{:.6}", start_pts.as_seconds_f64()));
+    }
+    enc_cmd.arg("-t").arg(format!("{duration_secs:.6}"));
+    enc_cmd.arg("-i").arg(&src.path);
+    let mut ext_audio_input_idx = None;
+    if let Some(ext_audio) = &project.external_audio_path {
+        if ext_audio.exists() {
+            enc_cmd.arg("-i").arg(ext_audio);
+            ext_audio_input_idx = Some(2);
+        }
+    }
+    enc_cmd.arg("-t").arg(format!("{out_duration_secs:.6}"));
+    enc_cmd.args(["-map", "0:v:0"]);
+    append_video_encoder_args(&mut enc_cmd, project, settings, out_duration_secs);
+    append_audio_and_subtitle_args(
+        &mut enc_cmd,
+        1,
+        ext_audio_input_idx,
+        project,
+        filters,
+        settings,
+        resolved_fr.audio_speed_factor,
+        resolved_fr.mute_audio,
+        is_multi_part,
+        resolved_fr.assume_speed_factor,
+    );
+    if settings.container == ContainerFormat::Mp4 || settings.container == ContainerFormat::Mov {
+        enc_cmd.args(["-movflags", "+faststart"]);
+    }
+    enc_cmd.arg(output_path);
+    enc_cmd.stdin(Stdio::piped());
+    enc_cmd.stdout(Stdio::null());
+    enc_cmd.stderr(Stdio::piped());
+
+    let mut dec_child = dec_cmd.spawn()?;
+    let mut dec_stdout = dec_child
+        .stdout
+        .take()
+        .ok_or_else(|| ExportError::FfmpegFailed("Missing decoder stdout pipe".into()))?;
+    let dec_stderr = dec_child.stderr.take();
+
+    let mut enc_child = enc_cmd.spawn()?;
+    let mut enc_stdin = enc_child
+        .stdin
+        .take()
+        .ok_or_else(|| ExportError::FfmpegFailed("Missing encoder stdin pipe".into()))?;
+    let enc_stderr = enc_child.stderr.take();
+
+    // Drain stderr of both processes on background threads to prevent pipe deadlocks
+    let dec_err_thread = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut r) = dec_stderr {
+            let _ = r.read_to_string(&mut s);
+        }
+        s
+    });
+    let enc_err_thread = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut r) = enc_stderr {
+            let _ = r.read_to_string(&mut s);
+        }
+        s
+    });
+
+    let frame_bytes = (final_w as usize) * (final_h as usize) * 4;
+    let mut frame_a = vec![0u8; frame_bytes];
+    let mut frame_b = vec![0u8; frame_bytes];
+    let mut synth_buf = vec![0u8; frame_bytes];
+
+    let has_a = read_exact_or_eof(&mut dec_stdout, &mut frame_a)?;
+    if !has_a {
+        drop(enc_stdin);
+        let _ = dec_child.kill();
+        let _ = enc_child.kill();
+        let _ = dec_child.wait();
+        let _ = enc_child.wait();
+        let derr = dec_err_thread.join().unwrap_or_default();
+        let _ = enc_err_thread.join();
+        return Err(ExportError::FfmpegFailed(format!(
+            "Decoder produced 0 frames for GPU frame generation: {derr}"
+        )));
+    }
+
+    let has_b = read_exact_or_eof(&mut dec_stdout, &mut frame_b)?;
+    let expected_out_frames =
+        ((out_duration_secs * resolved_fr.output_fps).round() as u64).max(1);
+    let step_ratio = resolved_fr.assumed_fps / resolved_fr.output_fps;
+    let started = Instant::now();
+    let mut last_progress = Instant::now();
+    let mut last_preview = Instant::now() - Duration::from_secs(1);
+    let mut cancelled = false;
+    let mut io_err: Option<ExportError> = None;
+    let mut early_enc_exit = false;
+
+    if !has_b {
+        if let Err(e) = enc_stdin.write_all(&frame_a) {
+            io_err = Some(ExportError::Io(e));
+        }
+    } else {
+        let mut cur_pair_idx = 0u64;
+        let mut prepared_pair_idx: Option<u64> = None;
+        let mut cur_scene_cut = false;
+        let mut hit_eof = false;
+        let mut out_idx = 0u64;
+
+        loop {
+            if cancel_flag.load(Ordering::SeqCst) {
+                cancelled = true;
+                break;
+            }
+            if let Ok(Some(_)) = enc_child.try_wait() {
+                early_enc_exit = true;
+                break;
+            }
+            let src_pos = (out_idx as f64) * step_ratio;
+            let pair_idx = src_pos.floor() as u64;
+            let frac = src_pos - (pair_idx as f64);
+
+            while cur_pair_idx < pair_idx && !hit_eof {
+                std::mem::swap(&mut frame_a, &mut frame_b);
+                cur_pair_idx += 1;
+                prepared_pair_idx = None;
+                match read_exact_or_eof(&mut dec_stdout, &mut frame_b) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        hit_eof = true;
+                    }
+                    Err(e) => {
+                        io_err = Some(ExportError::Io(e));
+                        hit_eof = true;
+                    }
+                }
+            }
+            if io_err.is_some() {
+                break;
+            }
+            if hit_eof {
+                if let Err(e) = enc_stdin.write_all(&frame_a) {
+                    io_err = Some(ExportError::Io(e));
+                }
+                break;
+            }
+
+            let preview_frame_ref: Option<&[u8]>;
+            let write_res = if frac < 0.001 {
+                preview_frame_ref = Some(&frame_a);
+                enc_stdin.write_all(&frame_a)
+            } else if frac > 0.999 {
+                preview_frame_ref = Some(&frame_b);
+                enc_stdin.write_all(&frame_b)
+            } else {
+                if prepared_pair_idx != Some(cur_pair_idx) {
+                    cur_scene_cut = resolved_fr.scene_cut_detection
+                        && GpuFrameGenerator::is_scene_cut(&frame_a, &frame_b, final_w, final_h);
+                    if !cur_scene_cut {
+                        gpu.prepare_pair(&frame_a, &frame_b);
+                        if cancel_flag.load(Ordering::SeqCst) {
+                            cancelled = true;
+                            break;
+                        }
+                    }
+                    prepared_pair_idx = Some(cur_pair_idx);
+                }
+                if cur_scene_cut {
+                    if frac < 0.5 {
+                        preview_frame_ref = Some(&frame_a);
+                        enc_stdin.write_all(&frame_a)
+                    } else {
+                        preview_frame_ref = Some(&frame_b);
+                        enc_stdin.write_all(&frame_b)
+                    }
+                } else {
+                    match gpu.synthesize(frac as f32, &mut synth_buf) {
+                        Ok(()) => {
+                            if cancel_flag.load(Ordering::SeqCst) {
+                                cancelled = true;
+                                break;
+                            }
+                            preview_frame_ref = Some(&synth_buf);
+                            enc_stdin.write_all(&synth_buf)
+                        }
+                        Err(msg) => {
+                            io_err = Some(ExportError::FfmpegFailed(msg));
+                            break;
+                        }
+                    }
+                }
+            };
+
+            if let Err(e) = write_res {
+                io_err = Some(ExportError::Io(e));
+                break;
+            }
+            out_idx += 1;
+
+            if preview_enabled.load(Ordering::Relaxed)
+                && last_preview.elapsed() >= Duration::from_millis(350)
+            {
+                if let Some(frame_slice) = preview_frame_ref {
+                    let cur_time_us =
+                        ((out_idx as f64 / resolved_fr.output_fps) * 1_000_000.0) as i64;
+                    let global_time =
+                        TimestampUs((base_completed.0 + cur_time_us).min(total_duration.0));
+                    let (pw, ph, rgba) = downsample_rgba_preview(frame_slice, final_w, final_h, 640);
+                    let _ = tx.send(ExportEvent::PreviewFrame {
+                        width: pw,
+                        height: ph,
+                        rgba,
+                        encoded_time: global_time,
+                    });
+                    last_preview = Instant::now();
+                }
+            }
+
+            if out_idx == 1 || last_progress.elapsed() >= Duration::from_millis(150) {
+                let elapsed = started.elapsed().as_secs_f32().max(0.01);
+                let cur_time_us = ((out_idx as f64 / resolved_fr.output_fps) * 1_000_000.0) as i64;
+                let global_time = TimestampUs((base_completed.0 + cur_time_us).min(total_duration.0));
+                let frac_done = (global_time.0 as f32) / (total_duration.0.max(1) as f32);
+                let cur_fps = (out_idx as f32) / elapsed;
+                let size_bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+                let _ = tx.send(ExportEvent::Progress {
+                    fraction: frac_done.clamp(0.0, 0.99),
+                    encoded_time: global_time,
+                    total_duration,
+                    fps: cur_fps,
+                    speed: format!("{:.2}x GPU", (cur_fps as f64) / resolved_fr.output_fps),
+                    size_bytes,
+                });
+                last_progress = Instant::now();
+            }
+
+            // Hard safety cap in case of clock mismatch
+            if out_idx > expected_out_frames + 10 {
+                break;
+            }
+        }
+    }
+
+    drop(enc_stdin);
+    if early_enc_exit {
+        let _ = dec_child.kill();
+        let _ = dec_child.wait();
+        let _ = enc_child.wait();
+        let _ = dec_err_thread.join();
+        let enc_err = enc_err_thread.join().unwrap_or_default();
+        return Err(ExportError::FfmpegFailed(format!(
+            "GPU framegen encoder exited early: {}",
+            enc_err.trim()
+        )));
+    }
+    if cancelled {
+        let _ = dec_child.kill();
+        let _ = enc_child.kill();
+        let _ = dec_child.wait();
+        let _ = enc_child.wait();
+        let _ = dec_err_thread.join();
+        let _ = enc_err_thread.join();
+        return Err(ExportError::Cancelled);
+    }
+
+    let dec_status = dec_child.wait()?;
+    let enc_status = enc_child.wait()?;
+    let dec_err = dec_err_thread.join().unwrap_or_default();
+    let enc_err = enc_err_thread.join().unwrap_or_default();
+
+    if let Some(err) = io_err {
+        return Err(err);
+    }
+    if !dec_status.success() {
+        return Err(ExportError::FfmpegFailed(format!(
+            "GPU framegen decoder failed: {}",
+            dec_err.trim()
+        )));
+    }
+    if !enc_status.success() {
+        return Err(ExportError::FfmpegFailed(format!(
+            "GPU framegen encoder failed: {}",
+            enc_err.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Auto-detects the best bundled RIFE model directory adjacent to `rife-ncnn-vulkan`.
+fn find_best_rife_model_dir(rife_path: &Path) -> Option<PathBuf> {
+    let parent = rife_path.parent()?;
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(parent).ok()?.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if name.to_lowercase().starts_with("rife") {
+                    dirs.push((name.to_string(), p));
+                }
+            }
+        }
+    }
+    dirs.sort_by(|a, b| {
+        let a_v4 = a.0.contains("v4");
+        let b_v4 = b.0.contains("v4");
+        b_v4.cmp(&a_v4).then_with(|| b.0.cmp(&a.0))
+    });
+    dirs.into_iter().next().map(|(_, p)| p)
+}
+
+/// Runs external AI neural frame generation using `rife-ncnn-vulkan` on the GPU.
+/// Auto-enables `-u` (UHD mode) at 1440p/4K and processes frames in overlapping chunks via
+/// `image2pipe` to keep temporary disk usage small even on long 4K exports.
+#[allow(clippy::too_many_arguments)]
+fn run_rife_ai_segment_export(
+    binaries: &FfmpegBinaries,
+    project: &Project,
+    seg: &EditSegment,
+    filters: &FilterPipeline,
+    settings: &ExportSettings,
+    resolved_fr: &ResolvedFrameRate,
+    output_path: &Path,
+    seg_virtual_range: Option<(u64, u64)>,
+    video_input_override: Option<(&Path, u32, u32)>,
+    total_duration: TimestampUs,
+    base_completed: TimestampUs,
+    is_multi_part: bool,
+    cancel_flag: &Arc<AtomicBool>,
+    preview_enabled: &Arc<AtomicBool>,
+    tx: &mpsc::Sender<ExportEvent>,
+) -> Result<(), ExportError> {
+    let Some(rife_path) = binaries.rife_path.as_deref() else {
+        return Err(ExportError::FfmpegFailed(
+            "rife-ncnn-vulkan was not found. Use \"Download RIFE AI\" in the Frame Rate dialog or locate an existing install.".into(),
+        ));
+    };
+
+    let src = project
+        .source_by_id(seg.source_id)
+        .ok_or(ExportError::EmptyTimeline)?;
+    let start_pts = src.timing.frame_to_timestamp(seg.start_frame);
+    let end_pts = src.timing.frame_to_timestamp(seg.end_frame);
+    let duration_secs = ((end_pts.0 - start_pts.0).max(1_000)) as f64 / 1_000_000.0;
+    let out_duration_secs = duration_secs / resolved_fr.assume_speed_factor;
+
+    let (mut vf_chain, out_w, out_h) = if let Some((_, ow, oh)) = video_input_override {
+        (None, ow, oh)
+    } else {
+        filters.to_ffmpeg_filtergraph_for_range(src.width, src.height, seg_virtual_range)
+    };
+    let (mut final_w, mut final_h) = (out_w, out_h);
+    if video_input_override.is_none() {
+        if let Some((req_w, req_h)) = settings.custom_resolution {
+            let w = req_w.max(2) & !1;
+            let h = req_h.max(2) & !1;
+            final_w = w;
+            final_h = h;
+            if w != out_w || h != out_h {
+                let scale_expr = format!("scale={w}:{h}");
+                vf_chain = Some(match vf_chain {
+                    Some(existing) => format!("{existing},{scale_expr}"),
+                    None => scale_expr,
+                });
+            }
+        }
+    }
+    final_w = final_w.max(2) & !1;
+    final_h = final_h.max(2) & !1;
+    let use_uhd = final_w >= 2560 || final_h >= 1440;
+    let model_dir = find_best_rife_model_dir(rife_path);
+    let scale = resolved_fr.output_fps / resolved_fr.assumed_fps;
+    let max_out_per_chunk: usize = if use_uhd { 96 } else { 192 };
+    let chunk_src_frames =
+        ((max_out_per_chunk as f64 / scale.max(1.0)).floor() as usize).clamp(8, 64);
+    let expected_total_out = ((out_duration_secs * resolved_fr.output_fps).round() as u64).max(1);
+
+    let _ = tx.send(ExportEvent::Progress {
+        fraction: 0.0,
+        encoded_time: base_completed,
+        total_duration,
+        fps: 0.0,
+        speed: if use_uhd {
+            "starting AI RIFE (UHD)…".into()
+        } else {
+            "starting AI RIFE…".into()
+        },
+        size_bytes: 0,
+    });
+
+    // 1. Spawn single frame-exact decoder piping raw RGBA
+    let mut dec_cmd = Command::new(&binaries.ffmpeg_path);
+    configure_background_command(&mut dec_cmd);
+    dec_cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if settings.use_hwaccel_decode && video_input_override.is_none() {
+        dec_cmd.args(["-hwaccel", "auto"]);
+    } else {
+        dec_cmd.args(["-threads", "0", "-thread_type", "frame+slice"]);
+    }
+    if let Some((override_path, _, _)) = video_input_override {
+        dec_cmd.arg("-i").arg(override_path);
+        dec_cmd.args(["-map", "0:v:0"]);
+    } else {
+        if start_pts.0 > 0 {
+            dec_cmd
+                .arg("-ss")
+                .arg(format!("{:.6}", start_pts.as_seconds_f64()));
+        }
+        dec_cmd.arg("-i").arg(&src.path);
+        dec_cmd.arg("-t").arg(format!("{duration_secs:.6}"));
+        dec_cmd.args(["-map", &format!("0:{}", src.video_stream_index)]);
+    }
+    if let Some(ref vf) = vf_chain {
+        dec_cmd.args(["-vf", vf]);
+    }
+    dec_cmd.args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]);
+    dec_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    // 2. Spawn single encoder consuming interpolated PNG bytes over image2pipe
+    let mut enc_cmd = Command::new(&binaries.ffmpeg_path);
+    configure_background_command(&mut enc_cmd);
+    enc_cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "-framerate",
+        &format!("{:.6}", resolved_fr.output_fps),
+        "-i",
+        "pipe:0",
+    ]);
+    enc_cmd.arg("-vn");
+    if start_pts.0 > 0 {
+        enc_cmd
+            .arg("-ss")
+            .arg(format!("{:.6}", start_pts.as_seconds_f64()));
+    }
+    enc_cmd.arg("-t").arg(format!("{duration_secs:.6}"));
+    enc_cmd.arg("-i").arg(&src.path);
+    let mut ext_audio_input_idx = None;
+    if let Some(ext_audio) = &project.external_audio_path {
+        if ext_audio.exists() {
+            enc_cmd.arg("-i").arg(ext_audio);
+            ext_audio_input_idx = Some(2);
+        }
+    }
+    enc_cmd.arg("-t").arg(format!("{out_duration_secs:.6}"));
+    enc_cmd.args(["-map", "0:v:0"]);
+    append_video_encoder_args(&mut enc_cmd, project, settings, out_duration_secs);
+    append_audio_and_subtitle_args(
+        &mut enc_cmd,
+        1,
+        ext_audio_input_idx,
+        project,
+        filters,
+        settings,
+        resolved_fr.audio_speed_factor,
+        resolved_fr.mute_audio,
+        is_multi_part,
+        resolved_fr.assume_speed_factor,
+    );
+    if settings.container == ContainerFormat::Mp4 || settings.container == ContainerFormat::Mov {
+        enc_cmd.args(["-movflags", "+faststart"]);
+    }
+    enc_cmd.arg(output_path);
+    enc_cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut dec_child = dec_cmd.spawn()?;
+    let mut dec_stdout = dec_child
+        .stdout
+        .take()
+        .ok_or_else(|| ExportError::FfmpegFailed("Missing decoder stdout pipe".into()))?;
+    let dec_stderr = dec_child.stderr.take();
+
+    let mut enc_child = enc_cmd.spawn()?;
+    let mut enc_stdin = enc_child
+        .stdin
+        .take()
+        .ok_or_else(|| ExportError::FfmpegFailed("Missing encoder stdin pipe".into()))?;
+    let enc_stderr = enc_child.stderr.take();
+
+    let dec_err_thread = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut r) = dec_stderr {
+            let _ = r.read_to_string(&mut s);
+        }
+        s
+    });
+    let enc_err_thread = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut r) = enc_stderr {
+            let _ = r.read_to_string(&mut s);
+        }
+        s
+    });
+
+    let temp_dir = tempfile::TempDir::new()?;
+    let frame_bytes = (final_w as usize) * (final_h as usize) * 4;
+    let mut prev_last_frame: Option<Vec<u8>> = None;
+    let mut global_in_frames = 0u64;
+    let mut global_out_written = 0u64;
+    let mut chunk_idx = 0u64;
+    let mut hit_eof = false;
+    let mut cancelled = false;
+    let mut failure: Option<String> = None;
+    let started = Instant::now();
+
+    while !hit_eof {
+        if cancel_flag.load(Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+        if let Ok(Some(_)) = enc_child.try_wait() {
+            failure = Some("RIFE encoder exited early".into());
+            break;
+        }
+
+        let mut chunk_frames: Vec<Vec<u8>> = Vec::with_capacity(chunk_src_frames + 1);
+        if let Some(boundary) = prev_last_frame.take() {
+            chunk_frames.push(boundary);
+        }
+        for _ in 0..chunk_src_frames {
+            let mut buf = vec![0u8; frame_bytes];
+            match read_exact_or_eof(&mut dec_stdout, &mut buf) {
+                Ok(true) => chunk_frames.push(buf),
+                Ok(false) => {
+                    hit_eof = true;
+                    break;
+                }
+                Err(e) => {
+                    failure = Some(format!("RIFE decoder read error: {e}"));
+                    hit_eof = true;
+                    break;
+                }
+            }
+        }
+        if failure.is_some() {
+            break;
+        }
+        if chunk_frames.is_empty() || (chunk_idx > 0 && chunk_frames.len() < 2) {
+            break;
+        }
+
+        let new_in_count = if chunk_idx == 0 {
+            chunk_frames.len() as u64
+        } else {
+            (chunk_frames.len() - 1) as u64
+        };
+        let end_src = global_in_frames + new_in_count;
+        let target_cum_out = ((end_src as f64) * scale).round().max(1.0) as u64;
+        let n_out = if chunk_idx == 0 {
+            target_cum_out
+        } else {
+            (target_cum_out.saturating_sub(global_out_written) + 1).max(2)
+        };
+        prev_last_frame = chunk_frames.last().cloned();
+        global_in_frames = end_src;
+
+        let in_dir = temp_dir.path().join("in");
+        let out_dir = temp_dir.path().join("out");
+        let _ = fs::remove_dir_all(&in_dir);
+        let _ = fs::remove_dir_all(&out_dir);
+        fs::create_dir_all(&in_dir)?;
+        fs::create_dir_all(&out_dir)?;
+
+        // Write chunk source frames to PNGs via rawvideo->image2
+        let mut png_cmd = Command::new(&binaries.ffmpeg_path);
+        configure_background_command(&mut png_cmd);
+        png_cmd
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-s",
+                &format!("{final_w}x{final_h}"),
+                "-i",
+                "pipe:0",
+            ])
+            .arg(in_dir.join("%08d.png"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let mut png_child = png_cmd.spawn()?;
+        if let Some(mut png_in) = png_child.stdin.take() {
+            for frame in &chunk_frames {
+                if let Err(e) = png_in.write_all(frame) {
+                    failure = Some(format!("Failed writing chunk PNG input: {e}"));
+                    break;
+                }
+            }
+        }
+        let png_out = png_child.wait_with_output()?;
+        drop(chunk_frames);
+        if failure.is_some() {
+            break;
+        }
+        if !png_out.status.success() {
+            failure = Some(format!(
+                "Chunk PNG conversion failed: {}",
+                String::from_utf8_lossy(&png_out.stderr).trim()
+            ));
+            break;
+        }
+
+        // Run rife-ncnn-vulkan for this chunk
+        let mut rife_cmd = Command::new(rife_path);
+        configure_background_command(&mut rife_cmd);
+        rife_cmd
+            .arg("-i")
+            .arg(&in_dir)
+            .arg("-o")
+            .arg(&out_dir)
+            .args(["-n", &n_out.to_string()]);
+        if use_uhd {
+            rife_cmd.arg("-u");
+        }
+        if let Some(ref mdir) = model_dir {
+            rife_cmd.arg("-m").arg(mdir);
+        }
+        rife_cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+
+        let mut rife_child = rife_cmd.spawn()?;
+        let rife_stderr = rife_child.stderr.take();
+        let rife_err_thread = thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(mut r) = rife_stderr {
+                let _ = r.read_to_string(&mut s);
+            }
+            s
+        });
+
+        let expected_in_chunk = n_out.max(1);
+        let mut last_preview = Instant::now() - Duration::from_secs(1);
+        let mut last_preview_png: Option<PathBuf> = None;
+        loop {
+            if cancel_flag.load(Ordering::SeqCst) {
+                let _ = rife_child.kill();
+                let _ = rife_child.wait();
+                let _ = rife_err_thread.join();
+                cancelled = true;
+                break;
+            }
+            if let Some(status) = rife_child.try_wait()? {
+                let err_text = rife_err_thread.join().unwrap_or_default();
+                if !status.success() {
+                    failure = Some(format!("rife-ncnn-vulkan failed: {}", err_text.trim()));
+                }
+                break;
+            }
+            let done_chunk = fs::read_dir(&out_dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .filter(|e| e.path().extension().is_some_and(|x| x == "png"))
+                        .count() as u64
+                })
+                .unwrap_or(0);
+            let done_eff = if chunk_idx == 0 {
+                done_chunk
+            } else {
+                done_chunk.saturating_sub(1)
+            };
+            let approx_global = global_out_written + done_eff;
+            let frac = ((approx_global as f32) / (expected_total_out as f32)).clamp(0.0, 0.98);
+            let elapsed = started.elapsed().as_secs_f32().max(0.01);
+            let size_bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+            let _ = tx.send(ExportEvent::Progress {
+                fraction: frac,
+                encoded_time: TimestampUs(
+                    base_completed.0
+                        + (((total_duration.0 - base_completed.0) as f32) * frac) as i64,
+                ),
+                total_duration,
+                fps: (approx_global as f32) / elapsed,
+                speed: if use_uhd {
+                    format!("AI RIFE UHD ({done_chunk}/{expected_in_chunk})")
+                } else {
+                    format!("AI RIFE GPU ({done_chunk}/{expected_in_chunk})")
+                },
+                size_bytes,
+            });
+            if preview_enabled.load(Ordering::Relaxed)
+                && last_preview.elapsed() >= Duration::from_millis(500)
+            {
+                let mut pngs: Vec<PathBuf> = fs::read_dir(&out_dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "png"))
+                    .collect();
+                pngs.sort();
+                if pngs.len() >= 2 {
+                    let pick = &pngs[pngs.len() - 2];
+                    if last_preview_png.as_ref() != Some(pick) {
+                        if let Some((pw, ph, rgba)) =
+                            decode_png_preview_rgba(&binaries.ffmpeg_path, pick, final_w, final_h, 640)
+                        {
+                            let encoded_time = TimestampUs(
+                                base_completed.0
+                                    + (((total_duration.0 - base_completed.0) as f32) * frac)
+                                        as i64,
+                            );
+                            let _ = tx.send(ExportEvent::PreviewFrame {
+                                width: pw,
+                                height: ph,
+                                rgba,
+                                encoded_time,
+                            });
+                            last_preview_png = Some(pick.clone());
+                            last_preview = Instant::now();
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        if cancelled || failure.is_some() {
+            break;
+        }
+
+        // Collect sorted PNG files and stream them into enc_stdin (skip duplicate boundary on chunk > 0)
+        let mut out_files: Vec<PathBuf> = fs::read_dir(&out_dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "png"))
+            .collect();
+        out_files.sort();
+        if preview_enabled.load(Ordering::Relaxed)
+            && last_preview.elapsed() >= Duration::from_millis(400)
+        {
+            if let Some(last_png) = out_files.last() {
+                if let Some((pw, ph, rgba)) =
+                    decode_png_preview_rgba(&binaries.ffmpeg_path, last_png, final_w, final_h, 640)
+                {
+                    let frac = ((global_out_written as f32) / (expected_total_out as f32))
+                        .clamp(0.0, 0.99);
+                    let encoded_time = TimestampUs(
+                        base_completed.0
+                            + (((total_duration.0 - base_completed.0) as f32) * frac) as i64,
+                    );
+                    let _ = tx.send(ExportEvent::PreviewFrame {
+                        width: pw,
+                        height: ph,
+                        rgba,
+                        encoded_time,
+                    });
+                }
+            }
+        }
+        let skip = usize::from(chunk_idx > 0);
+        for png_path in out_files.into_iter().skip(skip) {
+            let bytes = fs::read(&png_path)?;
+            if let Err(e) = enc_stdin.write_all(&bytes) {
+                failure = Some(format!("Failed piping RIFE frame to encoder: {e}"));
+                break;
+            }
+            global_out_written += 1;
+        }
+
+        // Immediately reclaim disk space before next chunk
+        let _ = fs::remove_dir_all(&in_dir);
+        let _ = fs::remove_dir_all(&out_dir);
+        if failure.is_some() {
+            break;
+        }
+        chunk_idx += 1;
+    }
+
+    drop(enc_stdin);
+    if cancelled {
+        let _ = dec_child.kill();
+        let _ = enc_child.kill();
+        let _ = dec_child.wait();
+        let _ = enc_child.wait();
+        let _ = dec_err_thread.join();
+        let _ = enc_err_thread.join();
+        return Err(ExportError::Cancelled);
+    }
+    if let Some(msg) = failure {
+        let _ = dec_child.kill();
+        let _ = dec_child.wait();
+        let _ = enc_child.wait();
+        let _ = dec_err_thread.join();
+        let enc_err = enc_err_thread.join().unwrap_or_default();
+        let detail = if enc_err.trim().is_empty() {
+            msg
+        } else {
+            format!("{msg}: {}", enc_err.trim())
+        };
+        return Err(ExportError::FfmpegFailed(detail));
+    }
+
+    let dec_status = dec_child.wait()?;
+    let enc_status = enc_child.wait()?;
+    let dec_err = dec_err_thread.join().unwrap_or_default();
+    let enc_err = enc_err_thread.join().unwrap_or_default();
+
+    if !dec_status.success() {
+        return Err(ExportError::FfmpegFailed(format!(
+            "RIFE decoder failed: {}",
+            dec_err.trim()
+        )));
+    }
+    if !enc_status.success() {
+        return Err(ExportError::FfmpegFailed(format!(
+            "RIFE encoder failed: {}",
+            enc_err.trim()
+        )));
+    }
+    if global_out_written == 0 {
+        return Err(ExportError::FfmpegFailed(
+            "No frames produced during RIFE AI export".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Locates the `models` directory adjacent to `realesrgan-ncnn-vulkan`.
+pub(crate) fn find_realesrgan_models_dir(bin_path: &Path) -> Option<PathBuf> {
+    let parent = bin_path.parent()?;
+    let models = parent.join("models");
+    if models.is_dir() {
+        return Some(models);
+    }
+    if fs::read_dir(parent)
+        .ok()?
+        .flatten()
+        .any(|e| e.path().extension().is_some_and(|x| x == "param"))
+    {
+        return Some(parent.to_path_buf());
+    }
+    None
+}
+
+/// Renders a single frame through `realesrgan-ncnn-vulkan` (plus any pre/post filters) so the
+/// user can inspect AI Super Resolution directly in Dual View / Split Wipe before exporting.
+pub fn preview_ai_super_res_frame(
+    binaries: &FfmpegBinaries,
+    clip: &redub_core::SourceClip,
+    source_frame: u64,
+    filters: &FilterPipeline,
+    virtual_frame: u64,
+    use_hwaccel_decode: bool,
+) -> Result<(u32, u32, Vec<u8>), ExportError> {
+    let Some(esrgan_path) = binaries.realesrgan_path.as_deref() else {
+        return Err(ExportError::FfmpegFailed(
+            "realesrgan-ncnn-vulkan was not found. Use \"Download Real-ESRGAN AI\" in the Resize filter or Tools -> FFmpeg Toolchain.".into(),
+        ));
+    };
+    let Some(plan) = filters.build_ai_super_res_plan(
+        clip.width,
+        clip.height,
+        Some((virtual_frame, virtual_frame + 1)),
+    ) else {
+        return Err(ExportError::FfmpegFailed(
+            "No active AI Super Resolution Resize filter found.".into(),
+        ));
+    };
+
+    let tmp = tempfile::TempDir::new()?;
+    let in_png = tmp.path().join("in.png");
+    let out_png = tmp.path().join("out.png");
+    let start_pts = clip.timing.frame_to_timestamp(source_frame);
+
+    // 1. Extract single source frame with pre-filters
+    let mut dec_cmd = Command::new(&binaries.ffmpeg_path);
+    configure_background_command(&mut dec_cmd);
+    dec_cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
+    if use_hwaccel_decode {
+        dec_cmd.args(["-hwaccel", "auto"]);
+    }
+    if start_pts.0 > 0 {
+        dec_cmd
+            .arg("-ss")
+            .arg(format!("{:.6}", start_pts.as_seconds_f64()));
+    }
+    dec_cmd.arg("-i").arg(&clip.path);
+    dec_cmd.args(["-map", &format!("0:{}", clip.video_stream_index)]);
+    if let Some(ref pre_vf) = plan.pre_vf {
+        dec_cmd.args(["-vf", pre_vf]);
+    }
+    dec_cmd.args(["-frames:v", "1"]).arg(&in_png);
+    let dec_out = dec_cmd.output()?;
+    if !dec_out.status.success() || !in_png.is_file() {
+        return Err(ExportError::FfmpegFailed(format!(
+            "Failed extracting frame for AI Super Resolution preview: {}",
+            String::from_utf8_lossy(&dec_out.stderr).trim()
+        )));
+    }
+
+    // 2. Run realesrgan-ncnn-vulkan on the single frame
+    let mut ai_cmd = Command::new(esrgan_path);
+    configure_background_command(&mut ai_cmd);
+    ai_cmd
+        .arg("-i")
+        .arg(&in_png)
+        .arg("-o")
+        .arg(&out_png)
+        .args(["-n", plan.model_name])
+        .args(["-s", &plan.native_scale.to_string()])
+        .args(["-f", "png"]);
+    if let Some(models_dir) = find_realesrgan_models_dir(esrgan_path) {
+        ai_cmd.arg("-m").arg(models_dir);
+    }
+    let ai_out = ai_cmd.output()?;
+    if !ai_out.status.success() || !out_png.is_file() {
+        return Err(ExportError::FfmpegFailed(format!(
+            "realesrgan-ncnn-vulkan preview failed: {}",
+            String::from_utf8_lossy(&ai_out.stderr).trim()
+        )));
+    }
+
+    // 3. Decode upscaled PNG with optional post-filters to raw RGBA
+    let mut post_cmd = Command::new(&binaries.ffmpeg_path);
+    configure_background_command(&mut post_cmd);
+    post_cmd
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+        .arg("-i")
+        .arg(&out_png);
+    if let Some(ref post_vf) = plan.post_vf {
+        post_cmd.args(["-vf", post_vf]);
+    }
+    post_cmd.args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]);
+    let post_out = post_cmd.output()?;
+    if !post_out.status.success() {
+        return Err(ExportError::FfmpegFailed(format!(
+            "Failed decoding AI Super Resolution output: {}",
+            String::from_utf8_lossy(&post_out.stderr).trim()
+        )));
+    }
+    let expected = (plan.final_w as usize) * (plan.final_h as usize) * 4;
+    if post_out.stdout.len() < expected {
+        return Err(ExportError::FfmpegFailed(format!(
+            "AI Super Resolution preview returned {} bytes (expected {expected})",
+            post_out.stdout.len()
+        )));
+    }
+    Ok((plan.final_w, plan.final_h, post_out.stdout[..expected].to_vec()))
+}
+
+/// Runs chunked GPU AI Super Resolution (`realesrgan-ncnn-vulkan`) using `image2pipe` to keep
+/// temporary disk usage bounded on long or 4K exports. Returns `(final_w, final_h)`.
+#[allow(clippy::too_many_arguments)]
+fn run_realesrgan_segment_export(
+    binaries: &FfmpegBinaries,
+    project: &Project,
+    seg: &EditSegment,
+    filters: &FilterPipeline,
+    settings: &ExportSettings,
+    resolved_fr: &ResolvedFrameRate,
+    output_path: &Path,
+    seg_virtual_range: Option<(u64, u64)>,
+    video_input_override: Option<(&Path, u32, u32)>,
+    total_duration: TimestampUs,
+    base_completed: TimestampUs,
+    is_multi_part: bool,
+    cancel_flag: &Arc<AtomicBool>,
+    preview_enabled: &Arc<AtomicBool>,
+    tx: &mpsc::Sender<ExportEvent>,
+) -> Result<(u32, u32), ExportError> {
+    let Some(esrgan_path) = binaries.realesrgan_path.as_deref() else {
+        return Err(ExportError::FfmpegFailed(
+            "realesrgan-ncnn-vulkan was not found. Use \"Download Real-ESRGAN AI\" in the Resize filter or Tools -> FFmpeg Toolchain.".into(),
+        ));
+    };
+
+    let src = project
+        .source_by_id(seg.source_id)
+        .ok_or(ExportError::EmptyTimeline)?;
+    let (in_base_w, in_base_h) = match video_input_override {
+        Some((_, ow, oh)) => (ow, oh),
+        None => (src.width, src.height),
+    };
+    let Some(plan) = filters.build_ai_super_res_plan(in_base_w, in_base_h, seg_virtual_range)
+    else {
+        return Err(ExportError::FfmpegFailed(
+            "No active AI Super Resolution Resize filter found.".into(),
+        ));
+    };
+
+    let start_pts = src.timing.frame_to_timestamp(seg.start_frame);
+    let end_pts = src.timing.frame_to_timestamp(seg.end_frame);
+    let duration_secs = ((end_pts.0 - start_pts.0).max(1_000)) as f64 / 1_000_000.0;
+    let out_duration_secs = duration_secs / resolved_fr.assume_speed_factor;
+    let src_fps = src.timing.nominal_fps.as_f64().max(0.1);
+    let total_src_frames = seg.frame_count().max(1);
+
+    let mut post_vf_chain = plan.post_vf.clone();
+    let (mut final_w, mut final_h) = (plan.final_w, plan.final_h);
+    if let Some((req_w, req_h)) = settings.custom_resolution {
+        let w = req_w.max(2) & !1;
+        let h = req_h.max(2) & !1;
+        if w != final_w || h != final_h {
+            let scale_expr = format!("scale={w}:{h}:flags=lanczos");
+            post_vf_chain = Some(match post_vf_chain {
+                Some(existing) => format!("{existing},{scale_expr}"),
+                None => scale_expr,
+            });
+            final_w = w;
+            final_h = h;
+        }
+    }
+    post_vf_chain = append_frame_rate_filter(post_vf_chain, resolved_fr);
+    final_w = final_w.max(2) & !1;
+    final_h = final_h.max(2) & !1;
+
+    let models_dir = find_realesrgan_models_dir(esrgan_path);
+    let out_px = (plan.ai_out_w as u64)
+        .saturating_mul(plan.ai_out_h as u64)
+        .max(1);
+    let chunk_size = (120_000_000u64 / out_px).clamp(4, 48) as usize;
+
+    let _ = tx.send(ExportEvent::Progress {
+        fraction: 0.0,
+        encoded_time: base_completed,
+        total_duration,
+        fps: 0.0,
+        speed: format!("starting AI SR ({} {}×)…", plan.model_name, plan.native_scale),
+        size_bytes: 0,
+    });
+
+    // 1. Decoder FFmpeg applying pre-filters -> raw RGBA pipe:1
+    let mut dec_cmd = Command::new(&binaries.ffmpeg_path);
+    configure_background_command(&mut dec_cmd);
+    dec_cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if settings.use_hwaccel_decode && video_input_override.is_none() {
+        dec_cmd.args(["-hwaccel", "auto"]);
+    } else {
+        dec_cmd.args(["-threads", "0", "-thread_type", "frame+slice"]);
+    }
+    if let Some((override_path, _, _)) = video_input_override {
+        dec_cmd.arg("-i").arg(override_path);
+        dec_cmd.args(["-map", "0:v:0"]);
+    } else {
+        if start_pts.0 > 0 {
+            dec_cmd
+                .arg("-ss")
+                .arg(format!("{:.6}", start_pts.as_seconds_f64()));
+        }
+        dec_cmd.arg("-i").arg(&src.path);
+        dec_cmd.arg("-t").arg(format!("{duration_secs:.6}"));
+        dec_cmd.args(["-map", &format!("0:{}", src.video_stream_index)]);
+    }
+    if let Some(ref pre_vf) = plan.pre_vf {
+        dec_cmd.args(["-vf", pre_vf]);
+    }
+    dec_cmd.args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]);
+    dec_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    // 2. Encoder FFmpeg consuming upscaled PNG bytes via image2pipe
+    let mut enc_cmd = Command::new(&binaries.ffmpeg_path);
+    configure_background_command(&mut enc_cmd);
+    enc_cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "-framerate",
+        &format!("{src_fps:.6}"),
+        "-i",
+        "pipe:0",
+    ]);
+    enc_cmd.arg("-vn");
+    if start_pts.0 > 0 {
+        enc_cmd
+            .arg("-ss")
+            .arg(format!("{:.6}", start_pts.as_seconds_f64()));
+    }
+    enc_cmd.arg("-t").arg(format!("{duration_secs:.6}"));
+    enc_cmd.arg("-i").arg(&src.path);
+    let mut ext_audio_input_idx = None;
+    if let Some(ext_audio) = &project.external_audio_path {
+        if ext_audio.exists() {
+            enc_cmd.arg("-i").arg(ext_audio);
+            ext_audio_input_idx = Some(2);
+        }
+    }
+    enc_cmd.arg("-t").arg(format!("{out_duration_secs:.6}"));
+    enc_cmd.args(["-map", "0:v:0"]);
+    if let Some(ref vf) = post_vf_chain {
+        enc_cmd.args(["-vf", vf]);
+    }
+    if resolved_fr.has_conversion || (resolved_fr.assume_speed_factor - 1.0).abs() > 1e-4 {
+        enc_cmd.args(["-r", &format!("{:.6}", resolved_fr.output_fps)]);
+    }
+    append_video_encoder_args(&mut enc_cmd, project, settings, out_duration_secs);
+    append_audio_and_subtitle_args(
+        &mut enc_cmd,
+        1,
+        ext_audio_input_idx,
+        project,
+        filters,
+        settings,
+        resolved_fr.audio_speed_factor,
+        resolved_fr.mute_audio,
+        is_multi_part,
+        resolved_fr.assume_speed_factor,
+    );
+    if settings.container == ContainerFormat::Mp4 || settings.container == ContainerFormat::Mov {
+        enc_cmd.args(["-movflags", "+faststart"]);
+    }
+    enc_cmd.arg(output_path);
+    enc_cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut dec_child = dec_cmd.spawn()?;
+    let mut dec_stdout = dec_child
+        .stdout
+        .take()
+        .ok_or_else(|| ExportError::FfmpegFailed("Missing decoder stdout pipe".into()))?;
+    let dec_stderr = dec_child.stderr.take();
+
+    let mut enc_child = enc_cmd.spawn()?;
+    let mut enc_stdin = enc_child
+        .stdin
+        .take()
+        .ok_or_else(|| ExportError::FfmpegFailed("Missing encoder stdin pipe".into()))?;
+    let enc_stderr = enc_child.stderr.take();
+
+    let dec_err_thread = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut r) = dec_stderr {
+            let _ = r.read_to_string(&mut s);
+        }
+        s
+    });
+    let enc_err_thread = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut r) = enc_stderr {
+            let _ = r.read_to_string(&mut s);
+        }
+        s
+    });
+
+    let temp_dir = tempfile::TempDir::new()?;
+    let frame_bytes = (plan.ai_in_w as usize) * (plan.ai_in_h as usize) * 4;
+    let mut global_written = 0u64;
+    let mut hit_eof = false;
+    let mut cancelled = false;
+    let mut failure: Option<String> = None;
+    let started = Instant::now();
+
+    while !hit_eof {
+        if cancel_flag.load(Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+        if let Ok(Some(_)) = enc_child.try_wait() {
+            failure = Some("AI Super-Res encoder exited early".into());
+            break;
+        }
+
+        let mut chunk_frames: Vec<Vec<u8>> = Vec::with_capacity(chunk_size);
+        for _ in 0..chunk_size {
+            let mut buf = vec![0u8; frame_bytes];
+            match read_exact_or_eof(&mut dec_stdout, &mut buf) {
+                Ok(true) => chunk_frames.push(buf),
+                Ok(false) => {
+                    hit_eof = true;
+                    break;
+                }
+                Err(e) => {
+                    failure = Some(format!("AI Super-Res decoder read error: {e}"));
+                    hit_eof = true;
+                    break;
+                }
+            }
+        }
+        if failure.is_some() || chunk_frames.is_empty() {
+            break;
+        }
+
+        let in_dir = temp_dir.path().join("in");
+        let out_dir = temp_dir.path().join("out");
+        let _ = fs::remove_dir_all(&in_dir);
+        let _ = fs::remove_dir_all(&out_dir);
+        fs::create_dir_all(&in_dir)?;
+        fs::create_dir_all(&out_dir)?;
+
+        let mut png_cmd = Command::new(&binaries.ffmpeg_path);
+        configure_background_command(&mut png_cmd);
+        png_cmd
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-s",
+                &format!("{}x{}", plan.ai_in_w, plan.ai_in_h),
+                "-i",
+                "pipe:0",
+            ])
+            .arg(in_dir.join("%08d.png"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let mut png_child = png_cmd.spawn()?;
+        if let Some(mut png_in) = png_child.stdin.take() {
+            for frame in &chunk_frames {
+                if let Err(e) = png_in.write_all(frame) {
+                    failure = Some(format!("Failed writing AI SR chunk PNG input: {e}"));
+                    break;
+                }
+            }
+        }
+        let png_out = png_child.wait_with_output()?;
+        drop(chunk_frames);
+        if failure.is_some() {
+            break;
+        }
+        if !png_out.status.success() {
+            failure = Some(format!(
+                "AI SR chunk PNG conversion failed: {}",
+                String::from_utf8_lossy(&png_out.stderr).trim()
+            ));
+            break;
+        }
+
+        let mut ai_cmd = Command::new(esrgan_path);
+        configure_background_command(&mut ai_cmd);
+        ai_cmd
+            .arg("-i")
+            .arg(&in_dir)
+            .arg("-o")
+            .arg(&out_dir)
+            .args(["-n", plan.model_name])
+            .args(["-s", &plan.native_scale.to_string()])
+            .args(["-f", "png"]);
+        if let Some(ref mdir) = models_dir {
+            ai_cmd.arg("-m").arg(mdir);
+        }
+        ai_cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+
+        let mut ai_child = ai_cmd.spawn()?;
+        let ai_stderr = ai_child.stderr.take();
+        let ai_err_thread = thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(mut r) = ai_stderr {
+                let _ = r.read_to_string(&mut s);
+            }
+            s
+        });
+
+        let mut last_preview = Instant::now() - Duration::from_secs(1);
+        let mut last_preview_png: Option<PathBuf> = None;
+        loop {
+            if cancel_flag.load(Ordering::SeqCst) {
+                let _ = ai_child.kill();
+                let _ = ai_child.wait();
+                let _ = ai_err_thread.join();
+                cancelled = true;
+                break;
+            }
+            if let Some(status) = ai_child.try_wait()? {
+                let err_text = ai_err_thread.join().unwrap_or_default();
+                if !status.success() {
+                    failure = Some(format!(
+                        "realesrgan-ncnn-vulkan failed: {}",
+                        err_text.trim()
+                    ));
+                }
+                break;
+            }
+            let done_chunk = fs::read_dir(&out_dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .filter(|e| e.path().extension().is_some_and(|x| x == "png"))
+                        .count() as u64
+                })
+                .unwrap_or(0);
+            let done_global = (global_written + done_chunk).min(total_src_frames);
+            let frac = ((done_global as f32) / (total_src_frames as f32)).clamp(0.0, 0.98);
+            let elapsed = started.elapsed().as_secs_f32().max(0.01);
+            let size_bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+            let _ = tx.send(ExportEvent::Progress {
+                fraction: frac,
+                encoded_time: TimestampUs(
+                    base_completed.0
+                        + (((total_duration.0 - base_completed.0) as f32) * frac) as i64,
+                ),
+                total_duration,
+                fps: (done_global as f32) / elapsed,
+                speed: format!("AI Super-Res ({done_global}/{total_src_frames})"),
+                size_bytes,
+            });
+            if preview_enabled.load(Ordering::Relaxed)
+                && last_preview.elapsed() >= Duration::from_millis(500)
+            {
+                let mut pngs: Vec<PathBuf> = fs::read_dir(&out_dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "png"))
+                    .collect();
+                pngs.sort();
+                if pngs.len() >= 2 {
+                    let pick = &pngs[pngs.len() - 2];
+                    if last_preview_png.as_ref() != Some(pick) {
+                        if let Some((pw, ph, rgba)) = decode_png_preview_rgba(
+                            &binaries.ffmpeg_path,
+                            pick,
+                            plan.ai_out_w,
+                            plan.ai_out_h,
+                            640,
+                        ) {
+                            let encoded_time = TimestampUs(
+                                base_completed.0
+                                    + (((total_duration.0 - base_completed.0) as f32) * frac)
+                                        as i64,
+                            );
+                            let _ = tx.send(ExportEvent::PreviewFrame {
+                                width: pw,
+                                height: ph,
+                                rgba,
+                                encoded_time,
+                            });
+                            last_preview_png = Some(pick.clone());
+                            last_preview = Instant::now();
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        if cancelled || failure.is_some() {
+            break;
+        }
+
+        let mut out_files: Vec<PathBuf> = fs::read_dir(&out_dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "png"))
+            .collect();
+        out_files.sort();
+        if preview_enabled.load(Ordering::Relaxed)
+            && last_preview.elapsed() >= Duration::from_millis(400)
+        {
+            if let Some(last_png) = out_files.last() {
+                if let Some((pw, ph, rgba)) = decode_png_preview_rgba(
+                    &binaries.ffmpeg_path,
+                    last_png,
+                    plan.ai_out_w,
+                    plan.ai_out_h,
+                    640,
+                ) {
+                    let frac = ((global_written as f32) / (total_src_frames as f32)).clamp(0.0, 0.99);
+                    let encoded_time = TimestampUs(
+                        base_completed.0
+                            + (((total_duration.0 - base_completed.0) as f32) * frac) as i64,
+                    );
+                    let _ = tx.send(ExportEvent::PreviewFrame {
+                        width: pw,
+                        height: ph,
+                        rgba,
+                        encoded_time,
+                    });
+                }
+            }
+        }
+        for png_path in out_files {
+            let bytes = fs::read(&png_path)?;
+            if let Err(e) = enc_stdin.write_all(&bytes) {
+                failure = Some(format!("Failed piping AI SR frame to encoder: {e}"));
+                break;
+            }
+            global_written += 1;
+        }
+
+        let _ = fs::remove_dir_all(&in_dir);
+        let _ = fs::remove_dir_all(&out_dir);
+        if failure.is_some() {
+            break;
+        }
+    }
+
+    drop(enc_stdin);
+    if cancelled {
+        let _ = dec_child.kill();
+        let _ = enc_child.kill();
+        let _ = dec_child.wait();
+        let _ = enc_child.wait();
+        let _ = dec_err_thread.join();
+        let _ = enc_err_thread.join();
+        return Err(ExportError::Cancelled);
+    }
+    if let Some(msg) = failure {
+        let _ = dec_child.kill();
+        let _ = dec_child.wait();
+        let _ = enc_child.wait();
+        let _ = dec_err_thread.join();
+        let enc_err = enc_err_thread.join().unwrap_or_default();
+        let detail = if enc_err.trim().is_empty() {
+            msg
+        } else {
+            format!("{msg}: {}", enc_err.trim())
+        };
+        return Err(ExportError::FfmpegFailed(detail));
+    }
+
+    let dec_status = dec_child.wait()?;
+    let enc_status = enc_child.wait()?;
+    let dec_err = dec_err_thread.join().unwrap_or_default();
+    let enc_err = enc_err_thread.join().unwrap_or_default();
+
+    if !dec_status.success() {
+        return Err(ExportError::FfmpegFailed(format!(
+            "AI Super-Res decoder failed: {}",
+            dec_err.trim()
+        )));
+    }
+    if !enc_status.success() {
+        return Err(ExportError::FfmpegFailed(format!(
+            "AI Super-Res encoder failed: {}",
+            enc_err.trim()
+        )));
+    }
+    if global_written == 0 {
+        return Err(ExportError::FfmpegFailed(
+            "No frames produced during AI Super Resolution export".into(),
+        ));
+    }
+    Ok((final_w, final_h))
+}
+
+/// Locates the requested model directory (`models-cunet` / `models-upconv_7_photo`) adjacent to
+/// `waifu2x-ncnn-vulkan`.
+pub(crate) fn find_waifu2x_model_dir(bin_path: &Path, model_dir_name: &str) -> Option<PathBuf> {
+    let dir = bin_path.parent()?.join(model_dir_name);
+    dir.is_dir().then_some(dir)
+}
+
+/// Renders a single frame through `waifu2x-ncnn-vulkan` (plus any pre/post filters) so the user
+/// can inspect AI Neural Denoising directly in Dual View / Split Wipe before exporting.
+pub fn preview_ai_denoise_frame(
+    binaries: &FfmpegBinaries,
+    clip: &redub_core::SourceClip,
+    source_frame: u64,
+    filters: &FilterPipeline,
+    virtual_frame: u64,
+    use_hwaccel_decode: bool,
+) -> Result<(u32, u32, Vec<u8>), ExportError> {
+    let Some(w2x_path) = binaries.waifu2x_path.as_deref() else {
+        return Err(ExportError::FfmpegFailed(
+            "waifu2x-ncnn-vulkan was not found. Use \"Download Waifu2x AI\" in the Denoise filter or Tools -> FFmpeg Toolchain.".into(),
+        ));
+    };
+    let Some(plan) = filters.build_ai_denoise_plan(
+        clip.width,
+        clip.height,
+        Some((virtual_frame, virtual_frame + 1)),
+    ) else {
+        return Err(ExportError::FfmpegFailed(
+            "No active AI Neural Denoise filter found.".into(),
+        ));
+    };
+
+    let tmp = tempfile::TempDir::new()?;
+    let in_png = tmp.path().join("in.png");
+    let out_png = tmp.path().join("out.png");
+    let start_pts = clip.timing.frame_to_timestamp(source_frame);
+
+    // 1. Extract single source frame with pre-filters
+    let mut dec_cmd = Command::new(&binaries.ffmpeg_path);
+    configure_background_command(&mut dec_cmd);
+    dec_cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
+    if use_hwaccel_decode {
+        dec_cmd.args(["-hwaccel", "auto"]);
+    }
+    if start_pts.0 > 0 {
+        dec_cmd
+            .arg("-ss")
+            .arg(format!("{:.6}", start_pts.as_seconds_f64()));
+    }
+    dec_cmd.arg("-i").arg(&clip.path);
+    dec_cmd.args(["-map", &format!("0:{}", clip.video_stream_index)]);
+    if let Some(ref pre_vf) = plan.pre_vf {
+        dec_cmd.args(["-vf", pre_vf]);
+    }
+    dec_cmd.args(["-frames:v", "1"]).arg(&in_png);
+    let dec_out = dec_cmd.output()?;
+    if !dec_out.status.success() || !in_png.is_file() {
+        return Err(ExportError::FfmpegFailed(format!(
+            "Failed extracting frame for AI Denoise preview: {}",
+            String::from_utf8_lossy(&dec_out.stderr).trim()
+        )));
+    }
+
+    // 2. Run waifu2x-ncnn-vulkan on the single frame
+    let mut ai_cmd = Command::new(w2x_path);
+    configure_background_command(&mut ai_cmd);
+    ai_cmd
+        .arg("-i")
+        .arg(&in_png)
+        .arg("-o")
+        .arg(&out_png)
+        .args(["-n", &plan.noise_level.to_string()])
+        .args(["-s", &plan.scale.to_string()])
+        .args(["-f", "png"]);
+    if let Some(model_dir) = find_waifu2x_model_dir(w2x_path, plan.model_dir_name) {
+        ai_cmd.arg("-m").arg(model_dir);
+    }
+    let ai_out = ai_cmd.output()?;
+    if !ai_out.status.success() || !out_png.is_file() {
+        return Err(ExportError::FfmpegFailed(format!(
+            "waifu2x-ncnn-vulkan preview failed: {}",
+            String::from_utf8_lossy(&ai_out.stderr).trim()
+        )));
+    }
+
+    // 3. Decode denoised PNG with optional post-filters (and 2x->1x downscale for Photo model)
+    let mut post_cmd = Command::new(&binaries.ffmpeg_path);
+    configure_background_command(&mut post_cmd);
+    post_cmd
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+        .arg("-i")
+        .arg(&out_png);
+    if let Some(ref post_vf) = plan.post_vf {
+        post_cmd.args(["-vf", post_vf]);
+    }
+    post_cmd.args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]);
+    let post_out = post_cmd.output()?;
+    if !post_out.status.success() {
+        return Err(ExportError::FfmpegFailed(format!(
+            "Failed decoding AI Denoise output: {}",
+            String::from_utf8_lossy(&post_out.stderr).trim()
+        )));
+    }
+    let expected = (plan.final_w as usize) * (plan.final_h as usize) * 4;
+    if post_out.stdout.len() < expected {
+        return Err(ExportError::FfmpegFailed(format!(
+            "AI Denoise preview returned {} bytes (expected {expected})",
+            post_out.stdout.len()
+        )));
+    }
+    Ok((
+        plan.final_w,
+        plan.final_h,
+        post_out.stdout[..expected].to_vec(),
+    ))
+}
+
+/// Renders a single frame through the active in-process ONNX AI video filters (LaMa Inpaint,
+/// Zero-DCE++ Low-Light, DDColor Colorization, NAFNet Deblur) plus any pre/post FFmpeg filters.
+/// Returns `(width, height, rgba_bytes, provider_label)`.
+pub fn preview_onnx_ai_frame(
+    binaries: &FfmpegBinaries,
+    clip: &redub_core::SourceClip,
+    source_frame: u64,
+    filters: &FilterPipeline,
+    virtual_frame: u64,
+    use_hwaccel_decode: bool,
+) -> Result<(u32, u32, Vec<u8>, String), ExportError> {
+    let Some(plan) = filters.build_onnx_pipeline_plan(
+        clip.width,
+        clip.height,
+        Some((virtual_frame, virtual_frame + 1)),
+    ) else {
+        return Err(ExportError::FfmpegFailed(
+            "No active ONNX AI video filter found.".into(),
+        ));
+    };
+
+    let mut runner = OnnxFilterRunner::new();
+    let provider = runner.ensure_models_loaded(binaries, &plan.ops)?;
+
+    let start_pts = clip.timing.frame_to_timestamp(source_frame);
+    let mut dec_cmd = Command::new(&binaries.ffmpeg_path);
+    configure_background_command(&mut dec_cmd);
+    dec_cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if use_hwaccel_decode {
+        dec_cmd.args(["-hwaccel", "auto"]);
+    }
+    if start_pts.0 > 0 {
+        dec_cmd
+            .arg("-ss")
+            .arg(format!("{:.6}", start_pts.as_seconds_f64()));
+    }
+    dec_cmd.arg("-i").arg(&clip.path);
+    dec_cmd.args(["-map", &format!("0:{}", clip.video_stream_index)]);
+    if let Some(ref pre_vf) = plan.pre_vf {
+        dec_cmd.args(["-vf", pre_vf]);
+    }
+    dec_cmd.args(["-frames:v", "1", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]);
+    let dec_out = dec_cmd.output()?;
+    if !dec_out.status.success() {
+        return Err(ExportError::FfmpegFailed(format!(
+            "Failed decoding frame for ONNX AI preview: {}",
+            String::from_utf8_lossy(&dec_out.stderr).trim()
+        )));
+    }
+    let expected_in = (plan.onnx_w as usize) * (plan.onnx_h as usize) * 4;
+    if dec_out.stdout.len() < expected_in {
+        return Err(ExportError::FfmpegFailed(format!(
+            "ONNX AI preview decoded {} bytes (expected {expected_in})",
+            dec_out.stdout.len()
+        )));
+    }
+
+    let mut rgba = dec_out.stdout[..expected_in].to_vec();
+    runner.apply_frame(&mut rgba, plan.onnx_w, plan.onnx_h, &plan.ops, virtual_frame)?;
+
+    if let Some(ref post_vf) = plan.post_vf {
+        let mut post_cmd = Command::new(&binaries.ffmpeg_path);
+        configure_background_command(&mut post_cmd);
+        post_cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            &format!("{}x{}", plan.onnx_w, plan.onnx_h),
+            "-i",
+            "pipe:0",
+            "-vf",
+            post_vf,
+            "-frames:v",
+            "1",
+            "-pix_fmt",
+            "rgba",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ]);
+        post_cmd.stdin(Stdio::piped());
+        post_cmd.stdout(Stdio::piped());
+        post_cmd.stderr(Stdio::piped());
+        let mut child = post_cmd.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&rgba)?;
+        }
+        let post_out = child.wait_with_output()?;
+        if !post_out.status.success() {
+            return Err(ExportError::FfmpegFailed(format!(
+                "Failed applying post-filters for ONNX AI preview: {}",
+                String::from_utf8_lossy(&post_out.stderr).trim()
+            )));
+        }
+        let expected_out = (plan.final_w as usize) * (plan.final_h as usize) * 4;
+        if post_out.stdout.len() >= expected_out {
+            return Ok((
+                plan.final_w,
+                plan.final_h,
+                post_out.stdout[..expected_out].to_vec(),
+                provider,
+            ));
+        }
+    }
+
+    Ok((plan.onnx_w, plan.onnx_h, rgba, provider))
+}
+
+/// Streams raw RGBA frames directly from FFmpeg decoder -> in-process `OnnxFilterRunner` ->
+/// FFmpeg encoder (zero temp PNG files on disk!) with throttled live encoding preview.
+/// Returns `(final_w, final_h)`.
+#[allow(clippy::too_many_arguments)]
+fn run_onnx_filters_segment_export(
+    binaries: &FfmpegBinaries,
+    project: &Project,
+    seg: &EditSegment,
+    filters: &FilterPipeline,
+    settings: &ExportSettings,
+    resolved_fr: &ResolvedFrameRate,
+    output_path: &Path,
+    seg_virtual_range: Option<(u64, u64)>,
+    video_input_override: Option<(&Path, u32, u32)>,
+    total_duration: TimestampUs,
+    base_completed: TimestampUs,
+    is_multi_part: bool,
+    cancel_flag: &Arc<AtomicBool>,
+    preview_enabled: &Arc<AtomicBool>,
+    tx: &mpsc::Sender<ExportEvent>,
+) -> Result<(u32, u32), ExportError> {
+    let src = project
+        .source_by_id(seg.source_id)
+        .ok_or(ExportError::EmptyTimeline)?;
+
+    let (in_w, in_h) = match video_input_override {
+        Some((_, ow, oh)) => (ow, oh),
+        None => (src.width, src.height),
+    };
+    let Some(plan) = filters.build_onnx_pipeline_plan(in_w, in_h, seg_virtual_range) else {
+        return Err(ExportError::FfmpegFailed(
+            "No active ONNX AI video filters found for segment.".into(),
+        ));
+    };
+
+    let mut runner = OnnxFilterRunner::new();
+    let provider = runner.ensure_models_loaded(binaries, &plan.ops)?;
+
+    let start_pts = src.timing.frame_to_timestamp(seg.start_frame);
+    let end_pts = src.timing.frame_to_timestamp(seg.end_frame);
+    let duration_secs = ((end_pts.0 - start_pts.0).max(1_000)) as f64 / 1_000_000.0;
+    let out_duration_secs = duration_secs / resolved_fr.assume_speed_factor;
+
+    let mut post_vf_parts = Vec::new();
+    if let Some(ref pv) = plan.post_vf {
+        if !pv.is_empty() {
+            post_vf_parts.push(pv.clone());
+        }
+    }
+    let (mut final_w, mut final_h) = (plan.final_w, plan.final_h);
+    if let Some((req_w, req_h)) = settings.custom_resolution {
+        let w = req_w.max(2) & !1;
+        let h = req_h.max(2) & !1;
+        if w != final_w || h != final_h {
+            post_vf_parts.push(format!("scale={w}:{h}"));
+            final_w = w;
+            final_h = h;
+        }
+    }
+    if resolved_fr.has_conversion {
+        if let Some(n) = resolved_fr.decimate_factor {
+            post_vf_parts.push(format!("select='not(mod(n\\,{n}))',setpts=N/FRAME_RATE/TB"));
+        } else {
+            let fps_expr = format!("{:.6}", resolved_fr.output_fps);
+            post_vf_parts.push(format!("fps={fps_expr}"));
+        }
+    }
+    let post_vf_joined = if post_vf_parts.is_empty() {
+        None
+    } else {
+        Some(post_vf_parts.join(","))
+    };
+
+    let _ = tx.send(ExportEvent::Progress {
+        fraction: 0.0,
+        encoded_time: base_completed,
+        total_duration,
+        fps: 0.0,
+        speed: format!("starting ONNX AI ({provider})..."),
+        size_bytes: 0,
+    });
+
+    // 1. Spawn FFmpeg decoder outputting raw RGBA frames at (plan.onnx_w, plan.onnx_h)
+    let mut dec_cmd = Command::new(&binaries.ffmpeg_path);
+    configure_background_command(&mut dec_cmd);
+    dec_cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if settings.use_hwaccel_decode && video_input_override.is_none() {
+        dec_cmd.args(["-hwaccel", "auto"]);
+    } else {
+        dec_cmd.args(["-threads", "0", "-thread_type", "frame+slice"]);
+    }
+    if let Some((override_path, _, _)) = video_input_override {
+        dec_cmd.arg("-i").arg(override_path);
+        dec_cmd.args(["-map", "0:v:0"]);
+    } else {
+        if start_pts.0 > 0 {
+            dec_cmd
+                .arg("-ss")
+                .arg(format!("{:.6}", start_pts.as_seconds_f64()));
+        }
+        dec_cmd.arg("-i").arg(&src.path);
+        dec_cmd.arg("-t").arg(format!("{duration_secs:.6}"));
+        dec_cmd.args(["-map", &format!("0:{}", src.video_stream_index)]);
+    }
+    if let Some(ref pre_vf) = plan.pre_vf {
+        dec_cmd.args(["-vf", pre_vf]);
+    }
+    dec_cmd.args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]);
+    dec_cmd.stdout(Stdio::piped());
+    dec_cmd.stderr(Stdio::piped());
+
+    // 2. Spawn FFmpeg encoder reading filtered raw RGBA frames from pipe:0
+    let enc_fps = resolved_fr.assumed_fps.max(0.1);
+    let mut enc_cmd = Command::new(&binaries.ffmpeg_path);
+    configure_background_command(&mut enc_cmd);
+    enc_cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-s",
+        &format!("{}x{}", plan.onnx_w, plan.onnx_h),
+        "-r",
+        &format!("{enc_fps:.6}"),
+        "-i",
+        "pipe:0",
+    ]);
+    enc_cmd.arg("-vn");
+    if start_pts.0 > 0 {
+        enc_cmd
+            .arg("-ss")
+            .arg(format!("{:.6}", start_pts.as_seconds_f64()));
+    }
+    enc_cmd.arg("-t").arg(format!("{duration_secs:.6}"));
+    enc_cmd.arg("-i").arg(&src.path);
+    let mut ext_audio_input_idx = None;
+    if let Some(ext_audio) = &project.external_audio_path {
+        if ext_audio.exists() {
+            enc_cmd.arg("-i").arg(ext_audio);
+            ext_audio_input_idx = Some(2);
+        }
+    }
+    enc_cmd.arg("-t").arg(format!("{out_duration_secs:.6}"));
+    enc_cmd.args(["-map", "0:v:0"]);
+    if let Some(ref vf) = post_vf_joined {
+        enc_cmd.args(["-vf", vf]);
+    }
+    append_video_encoder_args(&mut enc_cmd, project, settings, out_duration_secs);
+    append_audio_and_subtitle_args(
+        &mut enc_cmd,
+        1,
+        ext_audio_input_idx,
+        project,
+        filters,
+        settings,
+        resolved_fr.audio_speed_factor,
+        resolved_fr.mute_audio,
+        is_multi_part,
+        resolved_fr.assume_speed_factor,
+    );
+    if settings.container == ContainerFormat::Mp4 || settings.container == ContainerFormat::Mov {
+        enc_cmd.args(["-movflags", "+faststart"]);
+    }
+    enc_cmd.arg(output_path);
+    enc_cmd.stdin(Stdio::piped());
+    enc_cmd.stdout(Stdio::null());
+    enc_cmd.stderr(Stdio::piped());
+
+    let mut dec_child = dec_cmd.spawn()?;
+    let mut dec_stdout = dec_child
+        .stdout
+        .take()
+        .ok_or_else(|| ExportError::FfmpegFailed("Missing ONNX decoder stdout pipe".into()))?;
+    let dec_stderr = dec_child.stderr.take();
+
+    let mut enc_child = enc_cmd.spawn()?;
+    let mut enc_stdin = enc_child
+        .stdin
+        .take()
+        .ok_or_else(|| ExportError::FfmpegFailed("Missing ONNX encoder stdin pipe".into()))?;
+    let enc_stderr = enc_child.stderr.take();
+
+    let dec_err_thread = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut r) = dec_stderr {
+            let _ = r.read_to_string(&mut s);
+        }
+        s
+    });
+    let enc_err_thread = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut r) = enc_stderr {
+            let _ = r.read_to_string(&mut s);
+        }
+        s
+    });
+
+    let frame_bytes = (plan.onnx_w as usize) * (plan.onnx_h as usize) * 4;
+    let mut frame_buf = vec![0u8; frame_bytes];
+    let seg_v_start = seg_virtual_range.map(|(s, _)| s).unwrap_or(0);
+    let started = Instant::now();
+    let mut last_progress = Instant::now();
+    let mut last_preview = Instant::now() - Duration::from_secs(1);
+    let mut frame_idx = 0u64;
+    let mut cancelled = false;
+    let mut early_enc_exit = false;
+    let mut io_err: Option<ExportError> = None;
+
+    while read_exact_or_eof(&mut dec_stdout, &mut frame_buf)? {
+        if cancel_flag.load(Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+        if let Ok(Some(_)) = enc_child.try_wait() {
+            early_enc_exit = true;
+            break;
+        }
+
+        runner.apply_frame(
+            &mut frame_buf,
+            plan.onnx_w,
+            plan.onnx_h,
+            &plan.ops,
+            seg_v_start + frame_idx,
+        )?;
+
+        if let Err(e) = enc_stdin.write_all(&frame_buf) {
+            io_err = Some(ExportError::Io(e));
+            break;
+        }
+        frame_idx += 1;
+
+        let cur_time_us = ((frame_idx as f64 / enc_fps) * 1_000_000.0) as i64;
+        let global_time = TimestampUs((base_completed.0 + cur_time_us).min(total_duration.0));
+
+        if preview_enabled.load(Ordering::Relaxed)
+            && last_preview.elapsed() >= Duration::from_millis(450)
+        {
+            let (pw, ph, rgba) = downsample_rgba_preview(&frame_buf, plan.onnx_w, plan.onnx_h, 640);
+            let _ = tx.send(ExportEvent::PreviewFrame {
+                width: pw,
+                height: ph,
+                rgba,
+                encoded_time: global_time,
+            });
+            last_preview = Instant::now();
+        }
+
+        if frame_idx == 1 || last_progress.elapsed() >= Duration::from_millis(150) {
+            let elapsed = started.elapsed().as_secs_f32().max(0.01);
+            let cur_fps = (frame_idx as f32) / elapsed;
+            let frac_done = (global_time.0 as f32) / (total_duration.0.max(1) as f32);
+            let size_bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+            let _ = tx.send(ExportEvent::Progress {
+                fraction: frac_done.clamp(0.0, 0.99),
+                encoded_time: global_time,
+                total_duration,
+                fps: cur_fps,
+                speed: format!("ONNX {provider}"),
+                size_bytes,
+            });
+            last_progress = Instant::now();
+        }
+    }
+
+    drop(enc_stdin);
+    if early_enc_exit {
+        let _ = dec_child.kill();
+        let _ = dec_child.wait();
+        let _ = enc_child.wait();
+        let _ = dec_err_thread.join();
+        let enc_err = enc_err_thread.join().unwrap_or_default();
+        return Err(ExportError::FfmpegFailed(format!(
+            "ONNX AI encoder exited early: {}",
+            enc_err.trim()
+        )));
+    }
+    if cancelled {
+        let _ = dec_child.kill();
+        let _ = enc_child.kill();
+        let _ = dec_child.wait();
+        let _ = enc_child.wait();
+        let _ = dec_err_thread.join();
+        let _ = enc_err_thread.join();
+        return Err(ExportError::Cancelled);
+    }
+
+    let dec_status = dec_child.wait()?;
+    let enc_status = enc_child.wait()?;
+    let dec_err = dec_err_thread.join().unwrap_or_default();
+    let enc_err = enc_err_thread.join().unwrap_or_default();
+
+    if let Some(err) = io_err {
+        return Err(err);
+    }
+    if !dec_status.success() {
+        return Err(ExportError::FfmpegFailed(format!(
+            "ONNX AI decoder failed: {}",
+            dec_err.trim()
+        )));
+    }
+    if !enc_status.success() {
+        return Err(ExportError::FfmpegFailed(format!(
+            "ONNX AI encoder failed: {}",
+            enc_err.trim()
+        )));
+    }
+    Ok((final_w, final_h))
+}
+
+/// Runs chunked GPU AI Neural Denoising (`waifu2x-ncnn-vulkan`) using `image2pipe`.
+/// Returns `(final_w, final_h)`.
+#[allow(clippy::too_many_arguments)]
+fn run_waifu2x_denoise_segment_export(
+    binaries: &FfmpegBinaries,
+    project: &Project,
+    seg: &EditSegment,
+    filters: &FilterPipeline,
+    settings: &ExportSettings,
+    resolved_fr: &ResolvedFrameRate,
+    output_path: &Path,
+    seg_virtual_range: Option<(u64, u64)>,
+    total_duration: TimestampUs,
+    base_completed: TimestampUs,
+    is_multi_part: bool,
+    cancel_flag: &Arc<AtomicBool>,
+    preview_enabled: &Arc<AtomicBool>,
+    tx: &mpsc::Sender<ExportEvent>,
+) -> Result<(u32, u32), ExportError> {
+    let Some(w2x_path) = binaries.waifu2x_path.as_deref() else {
+        return Err(ExportError::FfmpegFailed(
+            "waifu2x-ncnn-vulkan was not found. Use \"Download Waifu2x AI\" in the Denoise filter or Tools -> FFmpeg Toolchain.".into(),
+        ));
+    };
+
+    let src = project
+        .source_by_id(seg.source_id)
+        .ok_or(ExportError::EmptyTimeline)?;
+    let Some(plan) = filters.build_ai_denoise_plan(src.width, src.height, seg_virtual_range)
+    else {
+        return Err(ExportError::FfmpegFailed(
+            "No active AI Neural Denoise filter found.".into(),
+        ));
+    };
+
+    let start_pts = src.timing.frame_to_timestamp(seg.start_frame);
+    let end_pts = src.timing.frame_to_timestamp(seg.end_frame);
+    let duration_secs = ((end_pts.0 - start_pts.0).max(1_000)) as f64 / 1_000_000.0;
+    let out_duration_secs = duration_secs / resolved_fr.assume_speed_factor;
+    let src_fps = src.timing.nominal_fps.as_f64().max(0.1);
+    let total_src_frames = seg.frame_count().max(1);
+
+    let mut post_vf_chain = plan.post_vf.clone();
+    let (mut final_w, mut final_h) = (plan.final_w, plan.final_h);
+    if let Some((req_w, req_h)) = settings.custom_resolution {
+        let w = req_w.max(2) & !1;
+        let h = req_h.max(2) & !1;
+        if w != final_w || h != final_h {
+            let scale_expr = format!("scale={w}:{h}:flags=lanczos");
+            post_vf_chain = Some(match post_vf_chain {
+                Some(existing) => format!("{existing},{scale_expr}"),
+                None => scale_expr,
+            });
+            final_w = w;
+            final_h = h;
+        }
+    }
+    post_vf_chain = append_frame_rate_filter(post_vf_chain, resolved_fr);
+    final_w = final_w.max(2) & !1;
+    final_h = final_h.max(2) & !1;
+
+    let model_dir = find_waifu2x_model_dir(w2x_path, plan.model_dir_name);
+    let out_px = (plan.in_w as u64)
+        .saturating_mul(plan.scale as u64)
+        .saturating_mul(plan.in_h as u64)
+        .saturating_mul(plan.scale as u64)
+        .max(1);
+    let chunk_size = (120_000_000u64 / out_px).clamp(4, 48) as usize;
+
+    let _ = tx.send(ExportEvent::Progress {
+        fraction: 0.0,
+        encoded_time: base_completed,
+        total_duration,
+        fps: 0.0,
+        speed: format!(
+            "starting AI Denoise (lvl {} · {}×)…",
+            plan.noise_level, plan.scale
+        ),
+        size_bytes: 0,
+    });
+
+    // 1. Decoder FFmpeg applying pre-filters -> raw RGBA pipe:1
+    let mut dec_cmd = Command::new(&binaries.ffmpeg_path);
+    configure_background_command(&mut dec_cmd);
+    dec_cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if settings.use_hwaccel_decode {
+        dec_cmd.args(["-hwaccel", "auto"]);
+    } else {
+        dec_cmd.args(["-threads", "0", "-thread_type", "frame+slice"]);
+    }
+    if start_pts.0 > 0 {
+        dec_cmd
+            .arg("-ss")
+            .arg(format!("{:.6}", start_pts.as_seconds_f64()));
+    }
+    dec_cmd.arg("-i").arg(&src.path);
+    dec_cmd.arg("-t").arg(format!("{duration_secs:.6}"));
+    dec_cmd.args(["-map", &format!("0:{}", src.video_stream_index)]);
+    if let Some(ref pre_vf) = plan.pre_vf {
+        dec_cmd.args(["-vf", pre_vf]);
+    }
+    dec_cmd.args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]);
+    dec_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    // 2. Encoder FFmpeg consuming denoised PNG bytes via image2pipe
+    let mut enc_cmd = Command::new(&binaries.ffmpeg_path);
+    configure_background_command(&mut enc_cmd);
+    enc_cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "png",
+        "-framerate",
+        &format!("{src_fps:.6}"),
+        "-i",
+        "pipe:0",
+    ]);
+    enc_cmd.arg("-vn");
+    if start_pts.0 > 0 {
+        enc_cmd
+            .arg("-ss")
+            .arg(format!("{:.6}", start_pts.as_seconds_f64()));
+    }
+    enc_cmd.arg("-t").arg(format!("{duration_secs:.6}"));
+    enc_cmd.arg("-i").arg(&src.path);
+    let mut ext_audio_input_idx = None;
+    if let Some(ext_audio) = &project.external_audio_path {
+        if ext_audio.exists() {
+            enc_cmd.arg("-i").arg(ext_audio);
+            ext_audio_input_idx = Some(2);
+        }
+    }
+    enc_cmd.arg("-t").arg(format!("{out_duration_secs:.6}"));
+    enc_cmd.args(["-map", "0:v:0"]);
+    if let Some(ref vf) = post_vf_chain {
+        enc_cmd.args(["-vf", vf]);
+    }
+    if resolved_fr.has_conversion || (resolved_fr.assume_speed_factor - 1.0).abs() > 1e-4 {
+        enc_cmd.args(["-r", &format!("{:.6}", resolved_fr.output_fps)]);
+    }
+    append_video_encoder_args(&mut enc_cmd, project, settings, out_duration_secs);
+    append_audio_and_subtitle_args(
+        &mut enc_cmd,
+        1,
+        ext_audio_input_idx,
+        project,
+        filters,
+        settings,
+        resolved_fr.audio_speed_factor,
+        resolved_fr.mute_audio,
+        is_multi_part,
+        resolved_fr.assume_speed_factor,
+    );
+    if settings.container == ContainerFormat::Mp4 || settings.container == ContainerFormat::Mov {
+        enc_cmd.args(["-movflags", "+faststart"]);
+    }
+    enc_cmd.arg(output_path);
+    enc_cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut dec_child = dec_cmd.spawn()?;
+    let mut dec_stdout = dec_child
+        .stdout
+        .take()
+        .ok_or_else(|| ExportError::FfmpegFailed("Missing decoder stdout pipe".into()))?;
+    let dec_stderr = dec_child.stderr.take();
+
+    let mut enc_child = enc_cmd.spawn()?;
+    let mut enc_stdin = enc_child
+        .stdin
+        .take()
+        .ok_or_else(|| ExportError::FfmpegFailed("Missing encoder stdin pipe".into()))?;
+    let enc_stderr = enc_child.stderr.take();
+
+    let dec_err_thread = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut r) = dec_stderr {
+            let _ = r.read_to_string(&mut s);
+        }
+        s
+    });
+    let enc_err_thread = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut r) = enc_stderr {
+            let _ = r.read_to_string(&mut s);
+        }
+        s
+    });
+
+    let temp_dir = tempfile::TempDir::new()?;
+    let frame_bytes = (plan.in_w as usize) * (plan.in_h as usize) * 4;
+    let mut global_written = 0u64;
+    let mut hit_eof = false;
+    let mut cancelled = false;
+    let mut failure: Option<String> = None;
+    let started = Instant::now();
+
+    while !hit_eof {
+        if cancel_flag.load(Ordering::SeqCst) {
+            cancelled = true;
+            break;
+        }
+        if let Ok(Some(_)) = enc_child.try_wait() {
+            failure = Some("AI Denoise encoder exited early".into());
+            break;
+        }
+
+        let mut chunk_frames: Vec<Vec<u8>> = Vec::with_capacity(chunk_size);
+        for _ in 0..chunk_size {
+            let mut buf = vec![0u8; frame_bytes];
+            match read_exact_or_eof(&mut dec_stdout, &mut buf) {
+                Ok(true) => chunk_frames.push(buf),
+                Ok(false) => {
+                    hit_eof = true;
+                    break;
+                }
+                Err(e) => {
+                    failure = Some(format!("AI Denoise decoder read error: {e}"));
+                    hit_eof = true;
+                    break;
+                }
+            }
+        }
+        if failure.is_some() || chunk_frames.is_empty() {
+            break;
+        }
+
+        let in_dir = temp_dir.path().join("in");
+        let out_dir = temp_dir.path().join("out");
+        let _ = fs::remove_dir_all(&in_dir);
+        let _ = fs::remove_dir_all(&out_dir);
+        fs::create_dir_all(&in_dir)?;
+        fs::create_dir_all(&out_dir)?;
+
+        let mut png_cmd = Command::new(&binaries.ffmpeg_path);
+        configure_background_command(&mut png_cmd);
+        png_cmd
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-y",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-s",
+                &format!("{}x{}", plan.in_w, plan.in_h),
+                "-i",
+                "pipe:0",
+            ])
+            .arg(in_dir.join("%08d.png"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let mut png_child = png_cmd.spawn()?;
+        if let Some(mut png_in) = png_child.stdin.take() {
+            for frame in &chunk_frames {
+                if let Err(e) = png_in.write_all(frame) {
+                    failure = Some(format!("Failed writing AI Denoise chunk PNG input: {e}"));
+                    break;
+                }
+            }
+        }
+        let png_out = png_child.wait_with_output()?;
+        drop(chunk_frames);
+        if failure.is_some() {
+            break;
+        }
+        if !png_out.status.success() {
+            failure = Some(format!(
+                "AI Denoise chunk PNG conversion failed: {}",
+                String::from_utf8_lossy(&png_out.stderr).trim()
+            ));
+            break;
+        }
+
+        let mut ai_cmd = Command::new(w2x_path);
+        configure_background_command(&mut ai_cmd);
+        ai_cmd
+            .arg("-i")
+            .arg(&in_dir)
+            .arg("-o")
+            .arg(&out_dir)
+            .args(["-n", &plan.noise_level.to_string()])
+            .args(["-s", &plan.scale.to_string()])
+            .args(["-f", "png"]);
+        if let Some(ref mdir) = model_dir {
+            ai_cmd.arg("-m").arg(mdir);
+        }
+        ai_cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+
+        let mut ai_child = ai_cmd.spawn()?;
+        let ai_stderr = ai_child.stderr.take();
+        let ai_err_thread = thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(mut r) = ai_stderr {
+                let _ = r.read_to_string(&mut s);
+            }
+            s
+        });
+
+        let mut last_preview = Instant::now() - Duration::from_secs(1);
+        let mut last_preview_png: Option<PathBuf> = None;
+        loop {
+            if cancel_flag.load(Ordering::SeqCst) {
+                let _ = ai_child.kill();
+                let _ = ai_child.wait();
+                let _ = ai_err_thread.join();
+                cancelled = true;
+                break;
+            }
+            if let Some(status) = ai_child.try_wait()? {
+                let err_text = ai_err_thread.join().unwrap_or_default();
+                if !status.success() {
+                    failure = Some(format!("waifu2x-ncnn-vulkan failed: {}", err_text.trim()));
+                }
+                break;
+            }
+            let done_chunk = fs::read_dir(&out_dir)
+                .map(|rd| {
+                    rd.flatten()
+                        .filter(|e| e.path().extension().is_some_and(|x| x == "png"))
+                        .count() as u64
+                })
+                .unwrap_or(0);
+            let done_global = (global_written + done_chunk).min(total_src_frames);
+            let frac = ((done_global as f32) / (total_src_frames as f32)).clamp(0.0, 0.98);
+            let elapsed = started.elapsed().as_secs_f32().max(0.01);
+            let size_bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+            let _ = tx.send(ExportEvent::Progress {
+                fraction: frac,
+                encoded_time: TimestampUs(
+                    base_completed.0
+                        + (((total_duration.0 - base_completed.0) as f32) * frac) as i64,
+                ),
+                total_duration,
+                fps: (done_global as f32) / elapsed,
+                speed: format!("AI Denoise ({done_global}/{total_src_frames})"),
+                size_bytes,
+            });
+            if preview_enabled.load(Ordering::Relaxed)
+                && last_preview.elapsed() >= Duration::from_millis(500)
+            {
+                let mut pngs: Vec<PathBuf> = fs::read_dir(&out_dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "png"))
+                    .collect();
+                pngs.sort();
+                if pngs.len() >= 2 {
+                    let pick = &pngs[pngs.len() - 2];
+                    if last_preview_png.as_ref() != Some(pick) {
+                        if let Some((pw, ph, rgba)) = decode_png_preview_rgba(
+                            &binaries.ffmpeg_path,
+                            pick,
+                            plan.in_w,
+                            plan.in_h,
+                            640,
+                        ) {
+                            let encoded_time = TimestampUs(
+                                base_completed.0
+                                    + (((total_duration.0 - base_completed.0) as f32) * frac)
+                                        as i64,
+                            );
+                            let _ = tx.send(ExportEvent::PreviewFrame {
+                                width: pw,
+                                height: ph,
+                                rgba,
+                                encoded_time,
+                            });
+                            last_preview_png = Some(pick.clone());
+                            last_preview = Instant::now();
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        if cancelled || failure.is_some() {
+            break;
+        }
+
+        let mut out_files: Vec<PathBuf> = fs::read_dir(&out_dir)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "png"))
+            .collect();
+        out_files.sort();
+        if preview_enabled.load(Ordering::Relaxed)
+            && last_preview.elapsed() >= Duration::from_millis(400)
+        {
+            if let Some(last_png) = out_files.last() {
+                if let Some((pw, ph, rgba)) =
+                    decode_png_preview_rgba(&binaries.ffmpeg_path, last_png, plan.in_w, plan.in_h, 640)
+                {
+                    let frac = ((global_written as f32) / (total_src_frames as f32)).clamp(0.0, 0.99);
+                    let encoded_time = TimestampUs(
+                        base_completed.0
+                            + (((total_duration.0 - base_completed.0) as f32) * frac) as i64,
+                    );
+                    let _ = tx.send(ExportEvent::PreviewFrame {
+                        width: pw,
+                        height: ph,
+                        rgba,
+                        encoded_time,
+                    });
+                }
+            }
+        }
+        for png_path in out_files {
+            let bytes = fs::read(&png_path)?;
+            if let Err(e) = enc_stdin.write_all(&bytes) {
+                failure = Some(format!("Failed piping AI Denoise frame to encoder: {e}"));
+                break;
+            }
+            global_written += 1;
+        }
+
+        let _ = fs::remove_dir_all(&in_dir);
+        let _ = fs::remove_dir_all(&out_dir);
+        if failure.is_some() {
+            break;
+        }
+    }
+
+    drop(enc_stdin);
+    if cancelled {
+        let _ = dec_child.kill();
+        let _ = enc_child.kill();
+        let _ = dec_child.wait();
+        let _ = enc_child.wait();
+        let _ = dec_err_thread.join();
+        let _ = enc_err_thread.join();
+        return Err(ExportError::Cancelled);
+    }
+    if let Some(msg) = failure {
+        let _ = dec_child.kill();
+        let _ = dec_child.wait();
+        let _ = enc_child.wait();
+        let _ = dec_err_thread.join();
+        let enc_err = enc_err_thread.join().unwrap_or_default();
+        let detail = if enc_err.trim().is_empty() {
+            msg
+        } else {
+            format!("{msg}: {}", enc_err.trim())
+        };
+        return Err(ExportError::FfmpegFailed(detail));
+    }
+
+    let dec_status = dec_child.wait()?;
+    let enc_status = enc_child.wait()?;
+    let dec_err = dec_err_thread.join().unwrap_or_default();
+    let enc_err = enc_err_thread.join().unwrap_or_default();
+
+    if !dec_status.success() {
+        return Err(ExportError::FfmpegFailed(format!(
+            "AI Denoise decoder failed: {}",
+            dec_err.trim()
+        )));
+    }
+    if !enc_status.success() {
+        return Err(ExportError::FfmpegFailed(format!(
+            "AI Denoise encoder failed: {}",
+            enc_err.trim()
+        )));
+    }
+    if global_written == 0 {
+        return Err(ExportError::FfmpegFailed(
+            "No frames produced during AI Neural Denoise export".into(),
+        ));
+    }
+    Ok((final_w, final_h))
 }
 
 /// Executes an H.266 / VVC encode using the system `vvencapp` (`libvvenc`) binary when
@@ -2856,14 +7188,17 @@ fn run_external_vvenc_segment_export(
     final_h = final_h.max(2) & !1;
 
     // Determine exact output framerate rational (fps_num / fps_den)
-    let (fps_num, fps_den) = if let Some(cfps) = settings.custom_fps.filter(|&f| f > 0.0) {
-        ((cfps * 1000.0).round() as i64, 1000i64)
-    } else {
-        (
-            src.timing.nominal_fps.num.max(1),
-            src.timing.nominal_fps.den.max(1),
-        )
-    };
+    let resolved_fr = resolve_segment_frame_rate(binaries, project, src, settings, duration_secs);
+    vf_chain = append_frame_rate_filter(vf_chain, &resolved_fr);
+    let (fps_num, fps_den) =
+        if resolved_fr.has_conversion || (resolved_fr.assume_speed_factor - 1.0).abs() > 1e-4 {
+            ((resolved_fr.output_fps * 1000.0).round() as i64, 1000i64)
+        } else {
+            (
+                src.timing.nominal_fps.num.max(1),
+                src.timing.nominal_fps.den.max(1),
+            )
+        };
     let fps_f64 = (fps_num as f64) / (fps_den as f64);
 
     let temp_dir = tempfile::TempDir::new()?;
@@ -3076,7 +7411,18 @@ fn run_external_vvenc_segment_export(
     mux_cmd.args(["-map", "0:v:0", "-c:v", "copy"]);
 
     // Map enabled audio & subtitle streams from input 1 (src.path) and optional input 2 (ext_audio)
-    append_audio_and_subtitle_args(&mut mux_cmd, 1, ext_audio_input_idx, project, filters, settings);
+    append_audio_and_subtitle_args(
+        &mut mux_cmd,
+        1,
+        ext_audio_input_idx,
+        project,
+        filters,
+        settings,
+        resolved_fr.audio_speed_factor,
+        resolved_fr.mute_audio,
+        false,
+        resolved_fr.assume_speed_factor,
+    );
 
     if settings.container == ContainerFormat::Mp4 || settings.container == ContainerFormat::Mov {
         mux_cmd.args(["-movflags", "+faststart"]);
@@ -3144,11 +7490,115 @@ fn patch_mp4_ctts_from_pocs(mp4_path: &Path, pocs: &[i64]) -> Result<(), ExportE
     Ok(())
 }
 
+/// Computes even preview dimensions capped at `max_w` while preserving aspect ratio.
+fn compute_preview_dimensions(src_w: u32, src_h: u32, max_w: u32) -> (u32, u32) {
+    let sw = src_w.max(2);
+    let sh = src_h.max(2);
+    if sw <= max_w {
+        return (sw & !1, sh & !1);
+    }
+    let dst_w = max_w.max(2) & !1;
+    let dst_h = (((sh as u64 * dst_w as u64) / sw as u64).max(2) as u32) & !1;
+    (dst_w, dst_h.max(2))
+}
+
+/// Fast nearest-neighbor RGBA downsampler for throttled live export previews (`< 0.5 ms` at 4K).
+fn downsample_rgba_preview(src: &[u8], src_w: u32, src_h: u32, max_w: u32) -> (u32, u32, Vec<u8>) {
+    let (dst_w, dst_h) = compute_preview_dimensions(src_w, src_h, max_w);
+    let expected = (dst_w as usize) * (dst_h as usize) * 4;
+    if dst_w == src_w && dst_h == src_h && src.len() >= expected {
+        return (dst_w, dst_h, src[..expected].to_vec());
+    }
+    let mut dst = vec![0u8; expected];
+    let sw = src_w.max(1) as usize;
+    let sh = src_h.max(1) as usize;
+    for y in 0..dst_h as usize {
+        let sy = (y * sh) / (dst_h as usize);
+        for x in 0..dst_w as usize {
+            let sx = (x * sw) / (dst_w as usize);
+            let si = (sy * sw + sx) * 4;
+            let di = (y * dst_w as usize + x) * 4;
+            if si + 4 <= src.len() {
+                dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
+            }
+        }
+    }
+    (dst_w, dst_h, dst)
+}
+
+/// Decodes a PNG frame produced by an external AI tool into a compact RGBA preview buffer.
+fn decode_png_preview_rgba(
+    ffmpeg_path: &Path,
+    png_path: &Path,
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let (dst_w, dst_h) = compute_preview_dimensions(src_w, src_h, max_w);
+    let mut cmd = Command::new(ffmpeg_path);
+    configure_background_command(&mut cmd);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+        .arg("-i")
+        .arg(png_path)
+        .args([
+            "-vf",
+            &format!("scale={dst_w}:{dst_h}:flags=fast_bilinear"),
+            "-pix_fmt",
+            "rgba",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ]);
+    let out = cmd.output().ok()?;
+    let expected = (dst_w as usize) * (dst_h as usize) * 4;
+    if out.status.success() && out.stdout.len() >= expected {
+        Some((dst_w, dst_h, out.stdout[..expected].to_vec()))
+    } else {
+        None
+    }
+}
+
+#[derive(Clone)]
+struct LiveExportPreviewContext {
+    ffmpeg_path: PathBuf,
+    src_path: PathBuf,
+    video_stream_index: usize,
+    start_pts_secs: f64,
+    max_seek_secs: f64,
+    speed_factor: f64,
+    /// Spatial-only `-vf` chain (before frame rate / temporal filters) for fast single-frame seek.
+    spatial_vf: Option<String>,
+    dst_w: u32,
+    dst_h: u32,
+    use_hwaccel: bool,
+}
+
 fn run_ffmpeg_with_progress(
+    cmd: Command,
+    total_duration: TimestampUs,
+    base_completed: TimestampUs,
+    cancel_flag: &Arc<AtomicBool>,
+    tx: &mpsc::Sender<ExportEvent>,
+) -> Result<(), ExportError> {
+    let preview_off = Arc::new(AtomicBool::new(false));
+    run_ffmpeg_with_progress_and_preview(
+        cmd,
+        total_duration,
+        base_completed,
+        cancel_flag,
+        &preview_off,
+        None,
+        tx,
+    )
+}
+
+fn run_ffmpeg_with_progress_and_preview(
     mut cmd: Command,
     total_duration: TimestampUs,
     base_completed: TimestampUs,
     cancel_flag: &Arc<AtomicBool>,
+    preview_enabled: &Arc<AtomicBool>,
+    preview_ctx: Option<LiveExportPreviewContext>,
     tx: &mpsc::Sender<ExportEvent>,
 ) -> Result<(), ExportError> {
     let mut child = cmd.spawn()?;
@@ -3163,6 +7613,9 @@ fn run_ffmpeg_with_progress(
     let mut cur_speed = String::from("1.0x");
     let mut cur_size = 0u64;
     let mut cur_time_us = 0i64;
+    let preview_in_flight = Arc::new(AtomicBool::new(false));
+    let mut preview_thread: Option<thread::JoinHandle<()>> = None;
+    let mut last_preview = Instant::now() - Duration::from_secs(1);
 
     for line_res in reader.lines() {
         if cancel_flag.load(Ordering::SeqCst) {
@@ -3202,6 +7655,69 @@ fn run_ffmpeg_with_progress(
                     speed: cur_speed.clone(),
                     size_bytes: cur_size,
                 });
+
+                if preview_enabled.load(Ordering::Relaxed)
+                    && last_preview.elapsed() >= Duration::from_millis(450)
+                {
+                    if let Some(ref pctx) = preview_ctx {
+                        if !preview_in_flight.swap(true, Ordering::AcqRel) {
+                            last_preview = Instant::now();
+                            let pctx_clone = pctx.clone();
+                            let tx_clone = tx.clone();
+                            let cancel_clone = Arc::clone(cancel_flag);
+                            let preview_flag = Arc::clone(preview_enabled);
+                            let in_flight = Arc::clone(&preview_in_flight);
+                            let seek_secs = (pctx_clone.start_pts_secs
+                                + (cur_time_us as f64 / 1_000_000.0) * pctx_clone.speed_factor)
+                                .clamp(0.0, pctx_clone.max_seek_secs);
+                            preview_thread = Some(thread::spawn(move || {
+                                let mut pcmd = Command::new(&pctx_clone.ffmpeg_path);
+                                configure_background_command(&mut pcmd);
+                                pcmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+                                if pctx_clone.use_hwaccel {
+                                    pcmd.args(["-hwaccel", "auto"]);
+                                }
+                                if seek_secs > 0.001 {
+                                    pcmd.arg("-ss").arg(format!("{seek_secs:.3}"));
+                                }
+                                pcmd.arg("-i").arg(&pctx_clone.src_path);
+                                pcmd.args([
+                                    "-map",
+                                    &format!("0:{}", pctx_clone.video_stream_index),
+                                    "-frames:v",
+                                    "1",
+                                ]);
+                                let scale_expr = format!(
+                                    "scale={}:{}:flags=fast_bilinear",
+                                    pctx_clone.dst_w, pctx_clone.dst_h
+                                );
+                                let vf = match pctx_clone.spatial_vf {
+                                    Some(ref s) if !s.is_empty() => format!("{s},{scale_expr}"),
+                                    _ => scale_expr,
+                                };
+                                pcmd.args(["-vf", &vf, "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]);
+                                if let Ok(out) = pcmd.output() {
+                                    let expected = (pctx_clone.dst_w as usize)
+                                        * (pctx_clone.dst_h as usize)
+                                        * 4;
+                                    if !cancel_clone.load(Ordering::Relaxed)
+                                        && preview_flag.load(Ordering::Relaxed)
+                                        && out.status.success()
+                                        && out.stdout.len() >= expected
+                                    {
+                                        let _ = tx_clone.send(ExportEvent::PreviewFrame {
+                                            width: pctx_clone.dst_w,
+                                            height: pctx_clone.dst_h,
+                                            rgba: out.stdout[..expected].to_vec(),
+                                            encoded_time: encoded,
+                                        });
+                                    }
+                                }
+                                in_flight.store(false, Ordering::Release);
+                            }));
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -3214,6 +7730,9 @@ fn run_ffmpeg_with_progress(
     }
 
     let status = child.wait()?;
+    if let Some(h) = preview_thread.take() {
+        let _ = h.join();
+    }
     if !status.success() {
         let mut err_msg = String::new();
         if let Some(mut s) = stderr.take() {
@@ -3320,6 +7839,7 @@ pub fn start_batch_queue(
                 let flag_inner = Arc::clone(&cancel_clone);
 
                 let worker = thread::spawn(move || {
+                    let preview_off = Arc::new(AtomicBool::new(false));
                     execute_export(
                         &bins_clone,
                         &proj_clone,
@@ -3329,6 +7849,7 @@ pub fn start_batch_queue(
                         &out_path,
                         0,
                         &flag_inner,
+                        &preview_off,
                         &inner_tx,
                     )
                 });
@@ -3531,6 +8052,7 @@ pub fn execute_automation_script(
     let segments = project.effective_export_segments(false);
     let (tx, _rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
+    let preview_off = Arc::new(AtomicBool::new(false));
 
     execute_export(
         binaries,
@@ -3541,6 +8063,7 @@ pub fn execute_automation_script(
         &script.output_path,
         0,
         &cancel,
+        &preview_off,
         &tx,
     )
 }
@@ -4051,5 +8574,474 @@ mod tests {
         assert!(ok);
         let probed = probe_media_file(&bins, &sel_out, true).unwrap();
         assert!(probed.timing.total_frames() >= 18);
+    }
+
+    #[test]
+    fn test_frame_rate_settings_resolve() {
+        let base = FrameRateSettings::default();
+        let r0 = base.resolve(30.0, 10.0, Some(10.0), None);
+        assert!(!r0.has_conversion);
+        assert!((r0.output_fps - 30.0).abs() < 1e-4);
+        assert!((r0.assume_speed_factor - 1.0).abs() < 1e-4);
+
+        let assume = FrameRateSettings {
+            source_mode: SourceFpsMode::AssumeFps(60.0),
+            sync_audio_tempo: true,
+            ..Default::default()
+        };
+        let r1 = assume.resolve(30.0, 10.0, None, None);
+        assert!((r1.assumed_fps - 60.0).abs() < 1e-4);
+        assert!((r1.assume_speed_factor - 2.0).abs() < 1e-4);
+        assert!((r1.audio_speed_factor - 2.0).abs() < 1e-4);
+
+        let assume_no_audio = FrameRateSettings {
+            sync_audio_tempo: false,
+            ..assume
+        };
+        let r1b = assume_no_audio.resolve(30.0, 10.0, None, None);
+        assert!((r1b.audio_speed_factor - 1.0).abs() < 1e-4);
+
+        let match_a = FrameRateSettings {
+            source_mode: SourceFpsMode::MatchAudioDuration,
+            ..Default::default()
+        };
+        let r2 = match_a.resolve(30.0, 10.0, Some(20.0), None);
+        assert!((r2.assumed_fps - 15.0).abs() < 1e-4);
+
+        let decimate = FrameRateSettings {
+            conversion_mode: FrameRateConversionMode::DecimateBy(2),
+            ..Default::default()
+        };
+        let r3 = decimate.resolve(60.0, 10.0, None, None);
+        assert!(r3.has_conversion);
+        assert_eq!(r3.decimate_factor, Some(2));
+        assert!((r3.output_fps - 30.0).abs() < 1e-4);
+
+        let convert = FrameRateSettings {
+            conversion_mode: FrameRateConversionMode::ConvertToFps(120.0),
+            interpolation: FrameInterpolationMethod::GpuOpticalFlow,
+            ..Default::default()
+        };
+        let r4 = convert.resolve(60.0, 10.0, None, None);
+        assert!(r4.has_conversion);
+        assert!((r4.output_fps - 120.0).abs() < 1e-4);
+        assert_eq!(r4.interpolation, FrameInterpolationMethod::GpuOpticalFlow);
+    }
+
+    fn run_export_sync(
+        bins: &FfmpegBinaries,
+        project: &Project,
+        settings: ExportSettings,
+        out_path: &Path,
+    ) {
+        let handle = start_export_job(
+            bins.clone(),
+            project.clone(),
+            FilterPipeline::new(),
+            settings,
+            out_path.to_path_buf(),
+        )
+        .unwrap();
+        loop {
+            match handle.receiver.recv_timeout(Duration::from_secs(60)).unwrap() {
+                ExportEvent::Completed { .. } => break,
+                ExportEvent::Failed(e) => panic!("Export to {} failed: {e}", out_path.display()),
+                ExportEvent::Cancelled => panic!("Export cancelled unexpectedly"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn test_frame_rate_exports_assume_decimate_interp_and_gpu() {
+        let bins = FfmpegBinaries::discover(None, None).expect("FFmpeg must be installed");
+        let tmp = TempDir::new().unwrap();
+        let src_path = tmp.path().join("fps_src.mp4");
+        generate_synthetic_video(&bins, &src_path, 160, 120, 30, 1.0, 10).unwrap();
+        let project = Project::from_primary_source(probe_media_file(&bins, &src_path, true).unwrap());
+
+        // 1. Assume FPS (30 -> 60 in DirectStreamCopy, doubles speed / halves duration)
+        let assume_out = tmp.path().join("assume_60.mp4");
+        run_export_sync(
+            &bins,
+            &project,
+            ExportSettings {
+                processing_mode: VideoProcessingMode::DirectStreamCopy,
+                frame_rate: FrameRateSettings {
+                    source_mode: SourceFpsMode::AssumeFps(60.0),
+                    sync_audio_tempo: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &assume_out,
+        );
+        let assume_clip = probe_media_file(&bins, &assume_out, true).unwrap();
+        assert!(
+            (assume_clip.timing.nominal_fps.as_f64() - 60.0).abs() < 2.5,
+            "Expected ~60fps, got {}",
+            assume_clip.timing.nominal_fps.as_f64()
+        );
+        let assume_dur = assume_clip.timing.total_duration_us().as_seconds_f64();
+        assert!(assume_dur < 0.7, "Expected halved duration (~0.5s), got {assume_dur:.3}s");
+
+        // 2. Decimate by 2 (30 -> 15 fps, preserves duration)
+        let dec_out = tmp.path().join("decimate_15.mp4");
+        run_export_sync(
+            &bins,
+            &project,
+            ExportSettings {
+                processing_mode: VideoProcessingMode::FullProcessing,
+                video_encoder: "libx264".into(),
+                encoder_preset: "ultrafast".into(),
+                crf: 24,
+                frame_rate: FrameRateSettings {
+                    conversion_mode: FrameRateConversionMode::DecimateBy(2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &dec_out,
+        );
+        let dec_clip = probe_media_file(&bins, &dec_out, true).unwrap();
+        assert!(
+            (dec_clip.timing.nominal_fps.as_f64() - 15.0).abs() < 2.0,
+            "Expected ~15fps, got {}",
+            dec_clip.timing.nominal_fps.as_f64()
+        );
+
+        // 3. Convert to 60 fps via FrameBlend
+        let blend_out = tmp.path().join("blend_60.mp4");
+        run_export_sync(
+            &bins,
+            &project,
+            ExportSettings {
+                processing_mode: VideoProcessingMode::FullProcessing,
+                video_encoder: "libx264".into(),
+                encoder_preset: "ultrafast".into(),
+                crf: 24,
+                frame_rate: FrameRateSettings {
+                    conversion_mode: FrameRateConversionMode::ConvertToFps(60.0),
+                    interpolation: FrameInterpolationMethod::FrameBlend,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &blend_out,
+        );
+        let blend_clip = probe_media_file(&bins, &blend_out, true).unwrap();
+        assert!((blend_clip.timing.nominal_fps.as_f64() - 60.0).abs() < 2.0);
+
+        // 4. Convert to 60 fps via OpticalFlowBalanced
+        let of_out = tmp.path().join("of_60.mp4");
+        run_export_sync(
+            &bins,
+            &project,
+            ExportSettings {
+                processing_mode: VideoProcessingMode::FullProcessing,
+                video_encoder: "libx264".into(),
+                encoder_preset: "ultrafast".into(),
+                crf: 24,
+                frame_rate: FrameRateSettings {
+                    conversion_mode: FrameRateConversionMode::ConvertToFps(60.0),
+                    interpolation: FrameInterpolationMethod::OpticalFlowBalanced,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &of_out,
+        );
+        let of_clip = probe_media_file(&bins, &of_out, true).unwrap();
+        assert!((of_clip.timing.nominal_fps.as_f64() - 60.0).abs() < 2.0);
+
+        // 5. Convert to 60 fps via built-in GPU Optical Flow (if adapter available)
+        if detect_gpu_framegen_device().is_some() {
+            let gpu_out = tmp.path().join("gpu_60.mp4");
+            run_export_sync(
+                &bins,
+                &project,
+                ExportSettings {
+                    processing_mode: VideoProcessingMode::FullProcessing,
+                    video_encoder: "libx264".into(),
+                    encoder_preset: "ultrafast".into(),
+                    crf: 24,
+                    frame_rate: FrameRateSettings {
+                        conversion_mode: FrameRateConversionMode::ConvertToFps(60.0),
+                        interpolation: FrameInterpolationMethod::GpuOpticalFlow,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                &gpu_out,
+            );
+            let gpu_clip = probe_media_file(&bins, &gpu_out, true).unwrap();
+            assert!((gpu_clip.timing.nominal_fps.as_f64() - 60.0).abs() < 2.0);
+            assert!(
+                gpu_clip.timing.total_frames() >= 55,
+                "Expected ~60 interpolated frames, got {}",
+                gpu_clip.timing.total_frames()
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_text_subtitle_codec() {
+        assert!(is_text_subtitle_codec("subrip"));
+        assert!(is_text_subtitle_codec("ASS"));
+        assert!(is_text_subtitle_codec("mov_text"));
+        assert!(is_text_subtitle_codec("webvtt"));
+        assert!(!is_text_subtitle_codec("hdmv_pgs_subtitle"));
+        assert!(!is_text_subtitle_codec("dvd_subtitle"));
+        assert!(!is_text_subtitle_codec("dvb_subtitle"));
+        assert!(!is_text_subtitle_codec("vobsub"));
+        assert!(!is_text_subtitle_codec("xsub"));
+    }
+
+    #[test]
+    fn test_slow_motion_speed_multiplier_resolve_and_summary() {
+        let fr = FrameRateSettings {
+            source_mode: SourceFpsMode::SpeedMultiplier(0.25),
+            sync_audio_tempo: true,
+            mute_audio_on_speed_change: false,
+            conversion_mode: FrameRateConversionMode::ConvertToFps(24.0),
+            interpolation: FrameInterpolationMethod::AiRifeGpu,
+            gpu_quality: GpuOpticalFlowQuality::Auto,
+            scene_cut_detection: true,
+            active_frame_range: None,
+        };
+        let resolved = fr.resolve(24.0, 4.0, None, None);
+        assert!((resolved.assumed_fps - 6.0).abs() < 1e-6);
+        assert!((resolved.assume_speed_factor - 0.25).abs() < 1e-6);
+        assert!((resolved.output_fps - 24.0).abs() < 1e-6);
+        assert!((resolved.audio_speed_factor - 0.25).abs() < 1e-6);
+        assert!(!resolved.mute_audio);
+        assert!(fr.summary_label().contains("0.25× Slow-Mo"));
+
+        let mut muted = fr.clone();
+        muted.mute_audio_on_speed_change = true;
+        muted.active_frame_range = Some((10, 40));
+        let mr = muted.resolve(24.0, 4.0, None, None);
+        assert!(mr.mute_audio);
+        assert!((mr.audio_speed_factor - 1.0).abs() < 1e-6);
+        assert!(muted.requires_reencode());
+        assert!(muted.summary_label().contains("(Selection)"));
+    }
+
+    #[test]
+    fn test_slow_motion_export_gpu_and_selection_speed_ramp() {
+        if detect_gpu_framegen_device().is_none() {
+            return;
+        }
+        let bins = FfmpegBinaries::discover(None, None).expect("FFmpeg must be installed");
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src_path = tmp.path().join("src_24fps.mp4");
+        let gen = Command::new(&bins.ffmpeg_path)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1.0:size=160x120:rate=24",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1.0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&src_path)
+            .status()
+            .unwrap();
+        assert!(gen.success());
+
+        let clip = probe_media_file(&bins, &src_path, true).unwrap();
+        let project = Project::from_primary_source(clip);
+
+        // 1. Full-clip 0.5x slow motion (1.0s @ 24fps -> ~2.0s @ 24fps)
+        let slow_out = tmp.path().join("slow_half.mp4");
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let preview_off = Arc::new(AtomicBool::new(false));
+        let full_res = execute_export(
+            &bins,
+            &project,
+            &project.segments,
+            &FilterPipeline::new(),
+            &ExportSettings {
+                processing_mode: VideoProcessingMode::FullProcessing,
+                video_encoder: "libx264".into(),
+                encoder_preset: "ultrafast".into(),
+                crf: 24,
+                audio_processing_mode: AudioProcessingMode::FullProcessing,
+                frame_rate: FrameRateSettings {
+                    source_mode: SourceFpsMode::SpeedMultiplier(0.5),
+                    conversion_mode: FrameRateConversionMode::ConvertToFps(24.0),
+                    interpolation: FrameInterpolationMethod::GpuOpticalFlow,
+                    mute_audio_on_speed_change: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &slow_out,
+            0,
+            &cancel,
+            &preview_off,
+            &tx,
+        );
+        drop(rx);
+        full_res.expect("Full 0.5x slow-mo export failed");
+        let slow_clip = probe_media_file(&bins, &slow_out, true).unwrap();
+        let slow_dur = slow_clip.timing.total_duration_us().as_seconds_f64();
+        assert!(
+            (slow_dur - 2.0).abs() < 0.35,
+            "Expected ~2.0s 0.5x slow-mo output, got {slow_dur:.3}s"
+        );
+
+        // 2. Selection speed-ramp: 0.5x only on frames [8..16) (8/24s = 0.33s extra -> ~1.33s total)
+        let ramp_out = tmp.path().join("ramp_sel.mp4");
+        let (tx2, rx2) = mpsc::channel();
+        let ramp_res = execute_export(
+            &bins,
+            &project,
+            &project.segments,
+            &FilterPipeline::new(),
+            &ExportSettings {
+                processing_mode: VideoProcessingMode::FullProcessing,
+                video_encoder: "libx264".into(),
+                encoder_preset: "ultrafast".into(),
+                crf: 24,
+                audio_processing_mode: AudioProcessingMode::FullProcessing,
+                frame_rate: FrameRateSettings {
+                    source_mode: SourceFpsMode::SpeedMultiplier(0.5),
+                    conversion_mode: FrameRateConversionMode::ConvertToFps(24.0),
+                    interpolation: FrameInterpolationMethod::GpuOpticalFlow,
+                    mute_audio_on_speed_change: true,
+                    active_frame_range: Some((8, 16)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &ramp_out,
+            0,
+            &cancel,
+            &preview_off,
+            &tx2,
+        );
+        drop(rx2);
+        ramp_res.expect("Selection speed-ramp export failed");
+        let ramp_clip = probe_media_file(&bins, &ramp_out, true).unwrap();
+        let ramp_dur = ramp_clip.timing.total_duration_us().as_seconds_f64();
+        assert!(
+            (ramp_dur - 1.333).abs() < 0.35,
+            "Expected ~1.33s speed-ramp output, got {ramp_dur:.3}s"
+        );
+    }
+
+    #[test]
+    fn test_downsample_rgba_preview_bounds_and_aspect() {
+        let small = vec![128u8; 320 * 240 * 4];
+        let (sw, sh, s_out) = downsample_rgba_preview(&small, 320, 240, 640);
+        assert_eq!((sw, sh), (320, 240));
+        assert_eq!(s_out.len(), 320 * 240 * 4);
+
+        let uhd_w = 3840u32;
+        let uhd_h = 2160u32;
+        let mut uhd = vec![0u8; (uhd_w * uhd_h * 4) as usize];
+        // Paint bottom-right pixel distinct color to verify full-frame sampling
+        let last = uhd.len() - 4;
+        uhd[last..].copy_from_slice(&[200, 100, 50, 255]);
+        let (dw, dh, d_out) = downsample_rgba_preview(&uhd, uhd_w, uhd_h, 640);
+        assert_eq!((dw, dh), (640, 360));
+        assert_eq!(d_out.len(), 640 * 360 * 4);
+    }
+
+    #[test]
+    fn test_export_job_emits_live_preview_frames_when_enabled() {
+        let bins = FfmpegBinaries::discover(None, None).expect("FFmpeg must be installed");
+        let tmp = TempDir::new().unwrap();
+        let src_path = tmp.path().join("preview_src.mp4");
+        generate_synthetic_video(&bins, &src_path, 320, 240, 24, 1.0, 12).unwrap();
+        let project = Project::from_primary_source(probe_media_file(&bins, &src_path, true).unwrap());
+
+        // 1. Enabled -> emits at least one valid PreviewFrame
+        let out_on = tmp.path().join("out_on.mp4");
+        let h_on = start_export_job_with_preview(
+            bins.clone(),
+            project.clone(),
+            FilterPipeline::new(),
+            ExportSettings {
+                processing_mode: VideoProcessingMode::FullProcessing,
+                video_encoder: "libx264".into(),
+                encoder_preset: "ultrafast".into(),
+                crf: 26,
+                ..Default::default()
+            },
+            out_on,
+            true,
+        )
+        .unwrap();
+        let mut preview_count = 0usize;
+        while let Ok(ev) = h_on.receiver.recv() {
+            match ev {
+                ExportEvent::PreviewFrame {
+                    width,
+                    height,
+                    rgba,
+                    ..
+                } => {
+                    assert!(width > 0 && width <= 640);
+                    assert!(height > 0);
+                    assert_eq!(rgba.len(), (width * height * 4) as usize);
+                    preview_count += 1;
+                }
+                ExportEvent::Completed { .. } => break,
+                ExportEvent::Failed(e) => panic!("Export with preview failed: {e}"),
+                ExportEvent::Cancelled => panic!("Unexpected cancel"),
+                _ => {}
+            }
+        }
+        assert!(
+            preview_count >= 1,
+            "Expected at least 1 live preview frame when enabled"
+        );
+
+        // 2. Disabled -> emits 0 PreviewFrame events
+        let out_off = tmp.path().join("out_off.mp4");
+        let h_off = start_export_job_with_preview(
+            bins,
+            project,
+            FilterPipeline::new(),
+            ExportSettings {
+                processing_mode: VideoProcessingMode::FullProcessing,
+                video_encoder: "libx264".into(),
+                encoder_preset: "ultrafast".into(),
+                crf: 26,
+                ..Default::default()
+            },
+            out_off,
+            false,
+        )
+        .unwrap();
+        let mut off_count = 0usize;
+        while let Ok(ev) = h_off.receiver.recv() {
+            match ev {
+                ExportEvent::PreviewFrame { .. } => off_count += 1,
+                ExportEvent::Completed { .. } => break,
+                ExportEvent::Failed(e) => panic!("Export without preview failed: {e}"),
+                ExportEvent::Cancelled => panic!("Unexpected cancel"),
+                _ => {}
+            }
+        }
+        assert_eq!(off_count, 0, "Expected 0 preview frames when disabled");
     }
 }

@@ -16,6 +16,9 @@ if (Test-Path $PkgDir) { Remove-Item -Recurse -Force $PkgDir }
 New-Item -ItemType Directory -Path $PkgDir | Out-Null
 
 Copy-Item "target\x86_64-pc-windows-msvc\release\$BinName" "$PkgDir\$BinName"
+Get-ChildItem "target\x86_64-pc-windows-msvc\release\*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+    Copy-Item $_.FullName "$PkgDir\$($_.Name)"
+}
 Copy-Item "README.md" "$PkgDir\README.md"
 Copy-Item "LICENSE" "$PkgDir\LICENSE"
 

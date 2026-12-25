@@ -33,16 +33,22 @@ pub enum ScalingAlgorithm {
     Spline,
     Area,
     Neighbor,
+    AiSuperResPhoto,
+    AiSuperResVideoFast,
+    AiSuperResAnime,
 }
 
 impl ScalingAlgorithm {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::Lanczos,
         Self::Bicubic,
         Self::Spline,
         Self::Area,
         Self::Bilinear,
         Self::Neighbor,
+        Self::AiSuperResPhoto,
+        Self::AiSuperResVideoFast,
+        Self::AiSuperResAnime,
     ];
 
     pub fn ffmpeg_flag(self) -> &'static str {
@@ -53,6 +59,7 @@ impl ScalingAlgorithm {
             Self::Spline => "spline",
             Self::Area => "area",
             Self::Neighbor => "neighbor",
+            Self::AiSuperResPhoto | Self::AiSuperResVideoFast | Self::AiSuperResAnime => "lanczos",
         }
     }
 
@@ -64,6 +71,64 @@ impl ScalingAlgorithm {
             Self::Spline => "Natural Bicubic Spline",
             Self::Area => "Area Averaging (Downscale)",
             Self::Neighbor => "Nearest Neighbor (Pixel Art)",
+            Self::AiSuperResPhoto => {
+                "AI Super Resolution — Live-Action / Photo (Real-ESRGAN x4plus)"
+            }
+            Self::AiSuperResVideoFast => {
+                "AI Super Resolution — Fast Video / Animation (Real-ESRGAN v3 2×/3×/4×)"
+            }
+            Self::AiSuperResAnime => {
+                "AI Super Resolution — Anime / Illustration HQ (Real-ESRGAN x4plus-anime)"
+            }
+        }
+    }
+
+    pub fn short_ai_label(self) -> &'static str {
+        match self {
+            Self::AiSuperResPhoto => "AI SR x4plus",
+            Self::AiSuperResVideoFast => "AI SR v3",
+            Self::AiSuperResAnime => "AI SR Anime",
+            _ => self.label(),
+        }
+    }
+
+    pub fn is_ai_super_res(self) -> bool {
+        matches!(
+            self,
+            Self::AiSuperResPhoto | Self::AiSuperResVideoFast | Self::AiSuperResAnime
+        )
+    }
+
+    pub fn realesrgan_model_name(self) -> Option<&'static str> {
+        match self {
+            Self::AiSuperResPhoto => Some("realesrgan-x4plus"),
+            Self::AiSuperResVideoFast => Some("realesr-animevideov3"),
+            Self::AiSuperResAnime => Some("realesrgan-x4plus-anime"),
+            _ => None,
+        }
+    }
+
+    pub fn realesrgan_native_scale(
+        self,
+        in_w: u32,
+        in_h: u32,
+        target_w: u32,
+        target_h: u32,
+    ) -> u32 {
+        match self {
+            Self::AiSuperResVideoFast => {
+                let ratio = (target_w as f64 / in_w.max(1) as f64)
+                    .max(target_h as f64 / in_h.max(1) as f64);
+                if ratio <= 2.05 {
+                    2
+                } else if ratio <= 3.05 {
+                    3
+                } else {
+                    4
+                }
+            }
+            Self::AiSuperResPhoto | Self::AiSuperResAnime => 4,
+            _ => 1,
         }
     }
 }
@@ -181,14 +246,22 @@ pub enum SharpenMode {
     #[default]
     UnsharpMask,
     ContrastAdaptive,
+    AiDeblur,
 }
 
 impl SharpenMode {
+    pub const ALL: [Self; 3] = [Self::UnsharpMask, Self::ContrastAdaptive, Self::AiDeblur];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::UnsharpMask => "Unsharp Mask (Luma + Chroma)",
             Self::ContrastAdaptive => "CAS (Contrast Adaptive Sharpening)",
+            Self::AiDeblur => "AI Deblur (NAFNet Neural)",
         }
+    }
+
+    pub fn is_ai_deblur(self) -> bool {
+        matches!(self, Self::AiDeblur)
     }
 }
 
@@ -197,15 +270,62 @@ pub enum DenoiseMode {
     #[default]
     Hqdn3d,
     AtaDenoise,
+    AiDenoiseFast,
+    AiDenoisePhoto,
 }
 
 impl DenoiseMode {
+    pub const ALL: [Self; 4] = [
+        Self::Hqdn3d,
+        Self::AtaDenoise,
+        Self::AiDenoiseFast,
+        Self::AiDenoisePhoto,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Hqdn3d => "hqdn3d (3D Spatial + Temporal)",
             Self::AtaDenoise => "atadenoise (Adaptive Temporal Averaging)",
+            Self::AiDenoiseFast => {
+                "AI Neural Denoise — Fast 1× / Compression Cleanup (Waifu2x CUNet)"
+            }
+            Self::AiDenoisePhoto => {
+                "AI Neural Denoise — Live-Action / Photo (Waifu2x Photo 2×)"
+            }
         }
     }
+
+    pub fn short_ai_label(self) -> &'static str {
+        match self {
+            Self::AiDenoiseFast => "AI Denoise 1×",
+            Self::AiDenoisePhoto => "AI Denoise Photo",
+            _ => self.label(),
+        }
+    }
+
+    pub fn is_ai_denoise(self) -> bool {
+        matches!(self, Self::AiDenoiseFast | Self::AiDenoisePhoto)
+    }
+
+    pub fn waifu2x_model_dir_name(self) -> Option<&'static str> {
+        match self {
+            Self::AiDenoiseFast => Some("models-cunet"),
+            Self::AiDenoisePhoto => Some("models-upconv_7_photo"),
+            _ => None,
+        }
+    }
+
+    pub fn waifu2x_scale(self) -> u32 {
+        match self {
+            Self::AiDenoiseFast => 1,
+            Self::AiDenoisePhoto => 2,
+            _ => 1,
+        }
+    }
+}
+
+fn default_ai_denoise_level() -> u8 {
+    1
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -265,6 +385,9 @@ fn default_scale_pct() -> f32 {
     100.0
 }
 fn default_gamma() -> f32 {
+    1.0
+}
+fn default_one() -> f32 {
     1.0
 }
 fn default_radius() -> u32 {
@@ -334,6 +457,18 @@ pub enum FilterKind {
         g_offset: f32,
         #[serde(default)]
         b_offset: f32,
+        /// Enable AI Low-Light Recovery (Zero-DCE++ ONNX)
+        #[serde(default)]
+        ai_low_light: bool,
+        /// AI Low-Light blend strength (0.0 to 1.0, default 1.0)
+        #[serde(default = "default_one")]
+        ai_low_light_strength: f32,
+        /// Enable AI B&W Colorization (DDColor ONNX)
+        #[serde(default)]
+        ai_colorize: bool,
+        /// AI Colorization blend strength (0.0 to 1.0, default 1.0)
+        #[serde(default = "default_one")]
+        ai_colorize_strength: f32,
     },
     Deinterlace {
         mode: DeinterlaceMode,
@@ -367,6 +502,9 @@ pub enum FilterKind {
         chroma_temporal: f32,
         #[serde(default)]
         mode: DenoiseMode,
+        /// AI denoise strength level: 0 (Light), 1 (Medium), 2 (Strong), 3 (Heavy).
+        #[serde(default = "default_ai_denoise_level")]
+        ai_level: u8,
     },
     Grayscale,
     Vignette {
@@ -448,13 +586,15 @@ pub enum FilterKind {
         subtitle_path: String,
         font_size: u32,
     },
-    /// Interactive DeLogo / Watermark remover (`delogo` filter with perimeter interpolation).
+    /// Interactive DeLogo / Watermark remover (`delogo` filter or AI LaMa inpainting).
     Delogo {
         x: u32,
         y: u32,
         width: u32,
         height: u32,
         show_border: bool,
+        #[serde(default)]
+        use_ai_inpaint: bool,
     },
     /// Image Overlay / Logo watermark (`movie` + `overlay` filter).
     LogoOverlay {
@@ -587,14 +727,17 @@ impl FilterKind {
                 spec_mode,
                 scale_percent,
                 aspect_mode: _,
-            } => match spec_mode {
-                ResizeSpecMode::Percentage => {
-                    format!("{scale_percent:.0}% ({})", algorithm.label())
+            } => {
+                let alg_lbl = if algorithm.is_ai_super_res() {
+                    format!("AI SR · {}", algorithm.short_ai_label())
+                } else {
+                    algorithm.label().to_string()
+                };
+                match spec_mode {
+                    ResizeSpecMode::Percentage => format!("{scale_percent:.0}% ({alg_lbl})"),
+                    ResizeSpecMode::Dimensions => format!("{width}×{height} ({alg_lbl})"),
                 }
-                ResizeSpecMode::Dimensions => {
-                    format!("{width}×{height} ({})", algorithm.label())
-                }
-            },
+            }
             Self::Rotate {
                 angle,
                 custom_degrees,
@@ -622,10 +765,21 @@ impl FilterKind {
                 gamma,
                 hue_degrees,
                 temperature,
+                ai_low_light,
+                ai_colorize,
                 ..
-            } => format!(
-                "Sat:{saturation:.2} Gam:{gamma:.2} Hue:{hue_degrees:+.0}° Temp:{temperature:+.2}"
-            ),
+            } => {
+                let mut s = format!(
+                    "Sat:{saturation:.2} Gam:{gamma:.2} Hue:{hue_degrees:+.0}° Temp:{temperature:+.2}"
+                );
+                if *ai_low_light {
+                    s.push_str(" + AI Low-Light");
+                }
+                if *ai_colorize {
+                    s.push_str(" + AI Colorize");
+                }
+                s
+            }
             Self::Deinterlace {
                 mode,
                 engine,
@@ -639,17 +793,33 @@ impl FilterKind {
             } => match mode {
                 SharpenMode::UnsharpMask => format!("Unsharp {radius}×{radius}: {amount:.2}"),
                 SharpenMode::ContrastAdaptive => format!("CAS: {amount:.2}"),
+                SharpenMode::AiDeblur => {
+                    format!("AI Deblur (NAFNet): {:.0}%", amount.clamp(0.0, 1.0) * 100.0)
+                }
             },
             Self::Denoise {
                 luma_spatial,
                 chroma_spatial,
                 luma_temporal,
                 mode,
+                ai_level,
                 ..
-            } => format!(
-                "{:?} S:{luma_spatial:.1}/{chroma_spatial:.1} T:{luma_temporal:.1}",
-                mode
-            ),
+            } => {
+                if mode.is_ai_denoise() {
+                    let lvl_name = match (*ai_level).min(3) {
+                        0 => "Light",
+                        1 => "Medium",
+                        2 => "Strong",
+                        _ => "Heavy",
+                    };
+                    format!("{} · Level {} ({lvl_name})", mode.short_ai_label(), (*ai_level).min(3))
+                } else {
+                    format!(
+                        "{:?} S:{luma_spatial:.1}/{chroma_spatial:.1} T:{luma_temporal:.1}",
+                        mode
+                    )
+                }
+            }
             Self::Grayscale => "BT.709 Luma".to_string(),
             Self::Vignette { angle_rad, .. } => format!("Angle: {angle_rad:.2} rad"),
             Self::TemporalSpeed {
@@ -732,8 +902,15 @@ impl FilterKind {
                 y,
                 width,
                 height,
+                use_ai_inpaint,
                 ..
-            } => format!("Rect {width}×{height} @ ({x},{y})"),
+            } => {
+                if *use_ai_inpaint {
+                    format!("AI Inpaint (LaMa) ({x},{y} {width}×{height})")
+                } else {
+                    format!("Rect {width}×{height} @ ({x},{y})")
+                }
+            }
             Self::LogoOverlay {
                 image_path,
                 scale_pct,
@@ -901,14 +1078,26 @@ impl FilterKind {
                 r_offset,
                 g_offset,
                 b_offset,
+                ai_low_light,
+                ai_colorize,
+                ..
             } => {
+                let rm = (r_offset + temperature * 0.25).clamp(-1.0, 1.0);
+                let gm = (*g_offset).clamp(-1.0, 1.0);
+                let bm = (b_offset - temperature * 0.25).clamp(-1.0, 1.0);
+                let manual_is_default = (saturation - 1.0).abs() < 0.001
+                    && (gamma - 1.0).abs() < 0.001
+                    && hue_degrees.abs() <= 0.01
+                    && rm.abs() <= 0.005
+                    && gm.abs() <= 0.005
+                    && bm.abs() <= 0.005;
+                if (*ai_low_light || *ai_colorize) && manual_is_default {
+                    return None;
+                }
                 let mut chain = format!("eq=saturation={saturation:.3}:gamma={gamma:.3}");
                 if hue_degrees.abs() > 0.01 {
                     chain.push_str(&format!(",hue=h={hue_degrees:.2}"));
                 }
-                let rm = (r_offset + temperature * 0.25).clamp(-1.0, 1.0);
-                let gm = (*g_offset).clamp(-1.0, 1.0);
-                let bm = (b_offset - temperature * 0.25).clamp(-1.0, 1.0);
                 if rm.abs() > 0.005 || gm.abs() > 0.005 || bm.abs() > 0.005 {
                     chain.push_str(&format!(",colorbalance=rm={rm:.3}:gm={gm:.3}:bm={bm:.3}"));
                 }
@@ -948,6 +1137,7 @@ impl FilterKind {
                     let strength = (*amount / 3.0).clamp(0.0, 1.0);
                     Some((format!("cas={strength:.3}"), current_w, current_h))
                 }
+                SharpenMode::AiDeblur => None,
             },
             Self::Denoise {
                 luma_spatial,
@@ -955,6 +1145,7 @@ impl FilterKind {
                 luma_temporal,
                 chroma_temporal,
                 mode,
+                ..
             } => match mode {
                 DenoiseMode::Hqdn3d => Some((
                     format!(
@@ -968,6 +1159,7 @@ impl FilterKind {
                     current_w,
                     current_h,
                 )),
+                DenoiseMode::AiDenoiseFast | DenoiseMode::AiDenoisePhoto => None,
             },
             Self::Grayscale => Some(("hue=s=0".to_string(), current_w, current_h)),
             Self::Vignette {
@@ -1209,7 +1401,11 @@ impl FilterKind {
                 width,
                 height,
                 show_border,
+                use_ai_inpaint,
             } => {
+                if *use_ai_inpaint {
+                    return None;
+                }
                 if current_w < 6 || current_h < 6 {
                     return None;
                 }
@@ -1556,6 +1752,589 @@ impl FilterPipeline {
             .any(|f| f.enabled && matches!(f.kind, FilterKind::Vidstab { .. }))
     }
 
+    /// Returns `true` if any enabled `Resize` filter uses AI Super Resolution (`Real-ESRGAN`).
+    pub fn has_ai_super_res(&self) -> bool {
+        self.filters.iter().any(|f| {
+            f.enabled
+                && matches!(
+                    f.kind,
+                    FilterKind::Resize { algorithm, .. } if algorithm.is_ai_super_res()
+                )
+        })
+    }
+
+    fn find_active_ai_super_res_index(
+        &self,
+        segment_virtual_range: Option<(u64, u64)>,
+    ) -> Option<usize> {
+        self.filters.iter().position(|f| {
+            f.enabled
+                && matches!(
+                    f.kind,
+                    FilterKind::Resize { algorithm, .. } if algorithm.is_ai_super_res()
+                )
+                && instance_overlaps_range(f, segment_virtual_range)
+        })
+    }
+
+    /// Splits the pipeline around the first active AI Super Resolution `Resize` filter into
+    /// `(strictly_before, sr_filter_only, strictly_after)`.
+    pub fn split_around_first_ai_super_res(
+        &self,
+        segment_virtual_range: Option<(u64, u64)>,
+    ) -> Option<(FilterPipeline, FilterPipeline, FilterPipeline)> {
+        let sr_idx = self.find_active_ai_super_res_index(segment_virtual_range)?;
+        let before = FilterPipeline {
+            filters: self.filters[..sr_idx].to_vec(),
+            next_id: self.next_id,
+        };
+        let sr_only = FilterPipeline {
+            filters: vec![self.filters[sr_idx].clone()],
+            next_id: self.next_id,
+        };
+        let after = FilterPipeline {
+            filters: self.filters[sr_idx + 1..].to_vec(),
+            next_id: self.next_id,
+        };
+        Some((before, sr_only, after))
+    }
+
+    /// Splits the pipeline into `(up_to_and_including_ai_super_res, remaining_filters)`.
+    pub fn split_after_first_ai_super_res(
+        &self,
+        segment_virtual_range: Option<(u64, u64)>,
+    ) -> Option<(FilterPipeline, FilterPipeline)> {
+        let sr_idx = self.find_active_ai_super_res_index(segment_virtual_range)?;
+        let stage1 = FilterPipeline {
+            filters: self.filters[..=sr_idx].to_vec(),
+            next_id: self.next_id,
+        };
+        let stage2 = FilterPipeline {
+            filters: self.filters[sr_idx + 1..].to_vec(),
+            next_id: self.next_id,
+        };
+        Some((stage1, stage2))
+    }
+
+    /// Splits the filter pipeline around the first active AI Super Resolution `Resize` filter
+    /// so export/preview can run `pre_vf` → `realesrgan-ncnn-vulkan` → `post_vf`.
+    pub fn build_ai_super_res_plan(
+        &self,
+        source_w: u32,
+        source_h: u32,
+        segment_virtual_range: Option<(u64, u64)>,
+    ) -> Option<AiSuperResPlan> {
+        let ai_idx = self.filters.iter().position(|f| {
+            if !f.enabled {
+                return false;
+            }
+            if !matches!(
+                f.kind,
+                FilterKind::Resize { algorithm, .. } if algorithm.is_ai_super_res()
+            ) {
+                return false;
+            }
+            if let Some((seg_v_start, seg_v_end)) = segment_virtual_range {
+                if seg_v_end <= seg_v_start {
+                    return false;
+                }
+                if f.has_frame_range() {
+                    let (opt_s, opt_e) = f.normalized_range();
+                    let seg_last = seg_v_end - 1;
+                    let eff_s = opt_s.unwrap_or(0);
+                    let eff_e = opt_e.unwrap_or(u64::MAX);
+                    if eff_e < seg_v_start || eff_s > seg_last {
+                        return false;
+                    }
+                }
+            }
+            true
+        })?;
+
+        let pre_pipe = FilterPipeline {
+            filters: self.filters[..ai_idx].to_vec(),
+            next_id: self.next_id,
+        };
+        let (pre_vf, ai_in_w, ai_in_h) =
+            pre_pipe.to_ffmpeg_filtergraph_for_range(source_w, source_h, segment_virtual_range);
+
+        let FilterKind::Resize {
+            width,
+            height,
+            algorithm,
+            spec_mode,
+            scale_percent,
+            aspect_mode,
+        } = self.filters[ai_idx].kind
+        else {
+            return None;
+        };
+
+        let model_name = algorithm.realesrgan_model_name()?;
+        let (target_w, target_h) = FilterKind::compute_resize_dimensions(
+            ai_in_w,
+            ai_in_h,
+            width,
+            height,
+            spec_mode,
+            scale_percent,
+            aspect_mode,
+        );
+        let native_scale = algorithm.realesrgan_native_scale(ai_in_w, ai_in_h, target_w, target_h);
+        let ai_out_w = ai_in_w.saturating_mul(native_scale);
+        let ai_out_h = ai_in_h.saturating_mul(native_scale);
+
+        let post_scale_expr = match (spec_mode, aspect_mode) {
+            (ResizeSpecMode::Dimensions, AspectRatioMode::FitAndPad) => Some(format!(
+                "scale={target_w}:{target_h}:force_original_aspect_ratio=decrease:flags=lanczos,pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:black"
+            )),
+            (ResizeSpecMode::Dimensions, AspectRatioMode::FillAndCrop) => Some(format!(
+                "scale={target_w}:{target_h}:force_original_aspect_ratio=increase:flags=lanczos,crop={target_w}:{target_h}"
+            )),
+            _ if ai_out_w != target_w || ai_out_h != target_h => {
+                Some(format!("scale={target_w}:{target_h}:flags=lanczos"))
+            }
+            _ => None,
+        };
+
+        let post_pipe = FilterPipeline {
+            filters: self.filters[ai_idx + 1..].to_vec(),
+            next_id: self.next_id,
+        };
+        let (rest_vf, final_w, final_h) =
+            post_pipe.to_ffmpeg_filtergraph_for_range(target_w, target_h, segment_virtual_range);
+
+        let mut post_parts = Vec::new();
+        if let Some(ps) = post_scale_expr {
+            post_parts.push(ps);
+        }
+        if let Some(rv) = rest_vf {
+            if !rv.is_empty() {
+                post_parts.push(rv);
+            }
+        }
+        let post_vf = if post_parts.is_empty() {
+            None
+        } else {
+            Some(post_parts.join(","))
+        };
+
+        Some(AiSuperResPlan {
+            pre_vf,
+            ai_in_w,
+            ai_in_h,
+            model_name,
+            native_scale,
+            ai_out_w,
+            ai_out_h,
+            post_vf,
+            final_w,
+            final_h,
+        })
+    }
+
+    /// Returns `true` if any enabled `Denoise` filter uses AI Neural Denoising (`Waifu2x`).
+    pub fn has_ai_denoise(&self) -> bool {
+        self.filters.iter().any(|f| {
+            f.enabled
+                && matches!(
+                    f.kind,
+                    FilterKind::Denoise { mode, .. } if mode.is_ai_denoise()
+                )
+        })
+    }
+
+    fn find_active_ai_denoise_index(
+        &self,
+        segment_virtual_range: Option<(u64, u64)>,
+    ) -> Option<usize> {
+        self.filters.iter().position(|f| {
+            if !f.enabled {
+                return false;
+            }
+            if !matches!(
+                f.kind,
+                FilterKind::Denoise { mode, .. } if mode.is_ai_denoise()
+            ) {
+                return false;
+            }
+            if let Some((seg_v_start, seg_v_end)) = segment_virtual_range {
+                if seg_v_end <= seg_v_start {
+                    return false;
+                }
+                if f.has_frame_range() {
+                    let (opt_s, opt_e) = f.normalized_range();
+                    let seg_last = seg_v_end - 1;
+                    let eff_s = opt_s.unwrap_or(0);
+                    let eff_e = opt_e.unwrap_or(u64::MAX);
+                    if eff_e < seg_v_start || eff_s > seg_last {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+    }
+
+    /// Splits the pipeline around the first active AI Neural Denoise filter so export/preview
+    /// can run `pre_vf` -> `waifu2x-ncnn-vulkan` -> `post_vf`.
+    pub fn build_ai_denoise_plan(
+        &self,
+        source_w: u32,
+        source_h: u32,
+        segment_virtual_range: Option<(u64, u64)>,
+    ) -> Option<AiDenoisePlan> {
+        let ai_idx = self.find_active_ai_denoise_index(segment_virtual_range)?;
+
+        let pre_pipe = FilterPipeline {
+            filters: self.filters[..ai_idx].to_vec(),
+            next_id: self.next_id,
+        };
+        let (pre_vf, in_w, in_h) =
+            pre_pipe.to_ffmpeg_filtergraph_for_range(source_w, source_h, segment_virtual_range);
+
+        let FilterKind::Denoise { mode, ai_level, .. } = self.filters[ai_idx].kind else {
+            return None;
+        };
+        let model_dir_name = mode.waifu2x_model_dir_name()?;
+        let scale = mode.waifu2x_scale();
+        let noise_level = ai_level.min(3);
+
+        let post_pipe = FilterPipeline {
+            filters: self.filters[ai_idx + 1..].to_vec(),
+            next_id: self.next_id,
+        };
+        let (rest_vf, final_w, final_h) =
+            post_pipe.to_ffmpeg_filtergraph_for_range(in_w, in_h, segment_virtual_range);
+
+        let mut post_parts = Vec::new();
+        if scale > 1 {
+            post_parts.push(format!("scale={in_w}:{in_h}:flags=lanczos"));
+        }
+        if let Some(rv) = rest_vf {
+            if !rv.is_empty() {
+                post_parts.push(rv);
+            }
+        }
+        let post_vf = if post_parts.is_empty() {
+            None
+        } else {
+            Some(post_parts.join(","))
+        };
+
+        Some(AiDenoisePlan {
+            pre_vf,
+            in_w,
+            in_h,
+            model_dir_name,
+            noise_level,
+            scale,
+            post_vf,
+            final_w,
+            final_h,
+        })
+    }
+
+    /// Splits the pipeline into `(up_to_and_including_ai_denoise, remaining_filters)` when an
+    /// active AI Neural Denoise filter is present.
+    pub fn split_after_first_ai_denoise(
+        &self,
+        segment_virtual_range: Option<(u64, u64)>,
+    ) -> Option<(FilterPipeline, FilterPipeline)> {
+        let ai_idx = self.find_active_ai_denoise_index(segment_virtual_range)?;
+        let stage1 = FilterPipeline {
+            filters: self.filters[..=ai_idx].to_vec(),
+            next_id: self.next_id,
+        };
+        let stage2 = FilterPipeline {
+            filters: self.filters[ai_idx + 1..].to_vec(),
+            next_id: self.next_id,
+        };
+        Some((stage1, stage2))
+    }
+
+    /// Returns `true` if any enabled filter uses an in-process ONNX AI video model
+    /// (LaMa Inpaint, Zero-DCE++ Low-Light, DDColor Colorization, or NAFNet Deblur).
+    pub fn has_onnx_ai_filters(&self) -> bool {
+        self.filters
+            .iter()
+            .any(|f| f.enabled && !f.kind.onnx_ops().is_empty())
+    }
+
+    /// Returns the list of ONNX model filenames required by active filters in this pipeline
+    /// for the optional half-open `segment_virtual_range`.
+    pub fn required_onnx_models(&self, segment_virtual_range: Option<(u64, u64)>) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for f in &self.filters {
+            if !f.enabled {
+                continue;
+            }
+            if !instance_overlaps_range(f, segment_virtual_range) {
+                continue;
+            }
+            for op in f.kind.onnx_ops() {
+                let name = op.model_filename();
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+        out
+    }
+
+    /// Splits the filter pipeline around active in-process ONNX AI video filters so export
+    /// and preview can run `pre_vf` -> `OnnxFilterRunner(ops)` -> `post_vf`.
+    /// Note: any manual FFmpeg sliders on a `ColorAdjust` card that also enables AI Low-Light
+    /// or AI Colorization are placed in `post_vf` so they apply right after AI enhancement.
+    pub fn build_onnx_pipeline_plan(
+        &self,
+        source_w: u32,
+        source_h: u32,
+        segment_virtual_range: Option<(u64, u64)>,
+    ) -> Option<OnnxPipelinePlan> {
+        let first_idx = self.filters.iter().position(|f| {
+            f.enabled
+                && !f.kind.onnx_ops().is_empty()
+                && instance_overlaps_range(f, segment_virtual_range)
+        })?;
+
+        let pre_pipe = FilterPipeline {
+            filters: self.filters[..first_idx].to_vec(),
+            next_id: self.next_id,
+        };
+        let (pre_vf, onnx_w, onnx_h) =
+            pre_pipe.to_ffmpeg_filtergraph_for_range(source_w, source_h, segment_virtual_range);
+
+        let mut ops = Vec::new();
+        let mut post_filters = Vec::new();
+        for f in &self.filters[first_idx..] {
+            if !f.enabled {
+                continue;
+            }
+            let overlaps = instance_overlaps_range(f, segment_virtual_range);
+            let f_ops = if overlaps {
+                f.kind.onnx_ops()
+            } else {
+                Vec::new()
+            };
+            if !f_ops.is_empty() {
+                let (start_frame, end_frame) = if f.kind.supports_frame_range() {
+                    f.normalized_range()
+                } else {
+                    (None, None)
+                };
+                for kind in f_ops {
+                    ops.push(OnnxVideoOp {
+                        kind,
+                        start_frame,
+                        end_frame,
+                    });
+                }
+                // Preserve manual FFmpeg sliders if present on ColorAdjust (or any hybrid filter).
+                if let FilterKind::ColorAdjust { .. } = f.kind {
+                    post_filters.push(f.clone());
+                }
+            } else {
+                post_filters.push(f.clone());
+            }
+        }
+
+        if ops.is_empty() {
+            return None;
+        }
+
+        let post_pipe = FilterPipeline {
+            filters: post_filters,
+            next_id: self.next_id,
+        };
+        let (post_vf, final_w, final_h) =
+            post_pipe.to_ffmpeg_filtergraph_for_range(onnx_w, onnx_h, segment_virtual_range);
+
+        Some(OnnxPipelinePlan {
+            pre_vf,
+            onnx_w,
+            onnx_h,
+            ops,
+            post_vf,
+            final_w,
+            final_h,
+        })
+    }
+
+    /// Returns a copy of this pipeline with all in-process ONNX AI ops disabled/stripped
+    /// (preserving manual `ColorAdjust` sliders and all standard FFmpeg filters).
+    pub fn strip_onnx_filters(&self) -> FilterPipeline {
+        let mut out = FilterPipeline {
+            filters: Vec::with_capacity(self.filters.len()),
+            next_id: self.next_id,
+        };
+        for f in &self.filters {
+            let mut cloned = f.clone();
+            match &mut cloned.kind {
+                FilterKind::Delogo { use_ai_inpaint, .. } if *use_ai_inpaint => {
+                    continue;
+                }
+                FilterKind::Sharpen { mode, .. } if mode.is_ai_deblur() => {
+                    continue;
+                }
+                FilterKind::ColorAdjust {
+                    ai_low_light,
+                    ai_colorize,
+                    ..
+                } if *ai_low_light || *ai_colorize => {
+                    *ai_low_light = false;
+                    *ai_colorize = false;
+                    // Only keep if manual sliders are non-default
+                    if cloned.kind.to_ffmpeg_expr(1280, 720).is_some() {
+                        out.filters.push(cloned);
+                    }
+                }
+                _ => out.filters.push(cloned),
+            }
+        }
+        out
+    }
+
+    /// Returns `true` if any enabled filter uses any AI video engine
+    /// (ONNX LaMa/Zero-DCE++/DDColor/NAFNet, Waifu2x Denoise, or Real-ESRGAN Super Resolution).
+    pub fn has_any_ai_video_filter(&self) -> bool {
+        self.has_onnx_ai_filters() || self.has_ai_denoise() || self.has_ai_super_res()
+    }
+
+    /// Returns `true` if any enabled filter active at `virtual_frame` uses an AI video engine.
+    pub fn has_active_ai_video_filter_at(&self, virtual_frame: u64) -> bool {
+        self.filters.iter().any(|f| {
+            if !f.is_active_at_frame(virtual_frame) {
+                return false;
+            }
+            !f.kind.onnx_ops().is_empty()
+                || matches!(f.kind, FilterKind::Denoise { mode, .. } if mode.is_ai_denoise())
+                || matches!(f.kind, FilterKind::Resize { algorithm, .. } if algorithm.is_ai_super_res())
+        })
+    }
+
+    /// When there is no active Waifu2x, Real-ESRGAN, or LaMa Inpaint at `virtual_frame` and
+    /// **exactly one** active strength-adjustable ONNX op (`ZeroDceLowLight`, `DdColorColorize`,
+    /// or `NafnetDeblur`), returns its strength (`0.0..=1.0`). Used for 60 fps live blending
+    /// against the cached 100%-AI frame.
+    pub fn single_strength_onnx_op_at(&self, virtual_frame: u64) -> Option<f32> {
+        let mut found_strength: Option<f32> = None;
+        for f in &self.filters {
+            if !f.is_active_at_frame(virtual_frame) {
+                continue;
+            }
+            if matches!(f.kind, FilterKind::Denoise { mode, .. } if mode.is_ai_denoise())
+                || matches!(f.kind, FilterKind::Resize { algorithm, .. } if algorithm.is_ai_super_res())
+            {
+                return None;
+            }
+            for op in f.kind.onnx_ops() {
+                match op {
+                    OnnxVideoOpKind::LamaInpaint { .. } => return None,
+                    OnnxVideoOpKind::ZeroDceLowLight { strength }
+                    | OnnxVideoOpKind::DdColorColorize { strength }
+                    | OnnxVideoOpKind::NafnetDeblur { strength } => {
+                        if found_strength.is_some() {
+                            return None;
+                        }
+                        found_strength = Some(strength.clamp(0.0, 1.0));
+                    }
+                }
+            }
+        }
+        found_strength
+    }
+
+    /// Returns a clone of this pipeline with all ONNX AI strength sliders normalized to `1.0`
+    /// so cache keys remain stable while dragging strength sliders.
+    pub fn clone_with_normalized_ai_strengths(&self) -> FilterPipeline {
+        let mut cloned = self.clone();
+        for f in &mut cloned.filters {
+            match &mut f.kind {
+                FilterKind::ColorAdjust {
+                    ai_low_light_strength,
+                    ai_colorize_strength,
+                    ..
+                } => {
+                    *ai_low_light_strength = 1.0;
+                    *ai_colorize_strength = 1.0;
+                }
+                FilterKind::Sharpen {
+                    amount,
+                    mode: SharpenMode::AiDeblur,
+                    ..
+                } => {
+                    *amount = 1.0;
+                }
+                _ => {}
+            }
+        }
+        cloned
+    }
+
+    /// Splits the pipeline around active ONNX AI video ops at `virtual_frame` into
+    /// `(pre_cpu_filters, active_onnx_ops, post_cpu_filters)`. Any manual sliders on a hybrid
+    /// `ColorAdjust` filter are preserved in `post_cpu_filters` with AI toggles cleared.
+    pub fn split_for_onnx_preview(
+        &self,
+        virtual_frame: u64,
+    ) -> Option<(FilterPipeline, Vec<OnnxVideoOp>, FilterPipeline)> {
+        let first_idx = self
+            .filters
+            .iter()
+            .position(|f| f.is_active_at_frame(virtual_frame) && !f.kind.onnx_ops().is_empty())?;
+
+        let pre_pipe = FilterPipeline {
+            filters: self.filters[..first_idx].to_vec(),
+            next_id: self.next_id,
+        };
+        let mut ops = Vec::new();
+        let mut post_filters = Vec::new();
+        for f in &self.filters[first_idx..] {
+            if !f.is_active_at_frame(virtual_frame) {
+                continue;
+            }
+            let f_ops = f.kind.onnx_ops();
+            if !f_ops.is_empty() {
+                for kind in f_ops {
+                    ops.push(OnnxVideoOp {
+                        kind,
+                        start_frame: None,
+                        end_frame: None,
+                    });
+                }
+                if let FilterKind::ColorAdjust { .. } = f.kind {
+                    let mut manual = f.clone();
+                    if let FilterKind::ColorAdjust {
+                        ai_low_light,
+                        ai_colorize,
+                        ..
+                    } = &mut manual.kind
+                    {
+                        *ai_low_light = false;
+                        *ai_colorize = false;
+                    }
+                    if manual.kind.to_ffmpeg_expr(1280, 720).is_some() {
+                        post_filters.push(manual);
+                    }
+                }
+            } else {
+                post_filters.push(f.clone());
+            }
+        }
+        if ops.is_empty() {
+            return None;
+        }
+        Some((
+            pre_pipe,
+            ops,
+            FilterPipeline {
+                filters: post_filters,
+                next_id: self.next_id,
+            },
+        ))
+    }
+
     /// Builds `(pass1_detect_vf, pass2_transform_vf, out_w, out_h)` for two-pass `vidstab`
     /// stabilization writing/reading motion vectors at `trf_path`.
     pub fn to_ffmpeg_vidstab_filtergraphs(
@@ -1643,11 +2422,27 @@ impl FilterPipeline {
     /// filters if `virtual_frame` is `None`).
     pub fn apply_to_rgba_at_frame(
         &self,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+        virtual_frame: Option<u64>,
+    ) -> (u32, u32, Vec<u8>) {
+        self.apply_to_rgba_scaled(width, height, width, height, pixels, virtual_frame)
+    }
+
+    /// Applies all enabled filters in-memory on a preview buffer of size `(width, height)` whose
+    /// filter coordinates (e.g. `Crop`, `Delogo`) are defined in native clip space `(native_w, native_h)`.
+    pub fn apply_to_rgba_scaled(
+        &self,
         mut width: u32,
         mut height: u32,
+        native_w: u32,
+        native_h: u32,
         mut pixels: Vec<u8>,
         virtual_frame: Option<u64>,
     ) -> (u32, u32, Vec<u8>) {
+        let mut cur_native_w = native_w.max(1);
+        let mut cur_native_h = native_h.max(1);
         for instance in &self.filters {
             if !instance.enabled {
                 continue;
@@ -1664,10 +2459,16 @@ impl FilterPipeline {
                     right,
                     bottom,
                 } => {
-                    let out_w = width.saturating_sub(left + right).max(2) & !1;
-                    let out_h = height.saturating_sub(top + bottom).max(2) & !1;
-                    let l = (*left).min(width.saturating_sub(out_w));
-                    let t = (*top).min(height.saturating_sub(out_h));
+                    let sx = width as f64 / cur_native_w as f64;
+                    let sy = height as f64 / cur_native_h as f64;
+                    let sl = ((*left as f64) * sx).round() as u32;
+                    let sr = ((*right as f64) * sx).round() as u32;
+                    let st = ((*top as f64) * sy).round() as u32;
+                    let sb = ((*bottom as f64) * sy).round() as u32;
+                    let out_w = width.saturating_sub(sl + sr).max(2) & !1;
+                    let out_h = height.saturating_sub(st + sb).max(2) & !1;
+                    let l = sl.min(width.saturating_sub(out_w));
+                    let t = st.min(height.saturating_sub(out_h));
                     let mut out = vec![0u8; (out_w * out_h * 4) as usize];
                     for y in 0..out_h {
                         let src_row_start = (((t + y) * width + l) * 4) as usize;
@@ -1681,6 +2482,8 @@ impl FilterPipeline {
                     width = out_w;
                     height = out_h;
                     pixels = out;
+                    cur_native_w = cur_native_w.saturating_sub(left + right).max(2) & !1;
+                    cur_native_h = cur_native_h.saturating_sub(top + bottom).max(2) & !1;
                 }
                 FilterKind::Resize {
                     width: target_w,
@@ -1760,6 +2563,17 @@ impl FilterPipeline {
                         height = out_h;
                         pixels = out;
                     }
+                    let (n_out_w, n_out_h) = FilterKind::compute_resize_dimensions(
+                        cur_native_w,
+                        cur_native_h,
+                        *target_w,
+                        *target_h,
+                        *spec_mode,
+                        *scale_percent,
+                        *aspect_mode,
+                    );
+                    cur_native_w = n_out_w.max(1);
+                    cur_native_h = n_out_h.max(1);
                 }
                 FilterKind::Rotate {
                     angle,
@@ -1782,6 +2596,7 @@ impl FilterPipeline {
                         width = out_w;
                         height = out_h;
                         pixels = out;
+                        std::mem::swap(&mut cur_native_w, &mut cur_native_h);
                     }
                     RotationAngle::Rotate180 => {
                         let total_px = (width * height) as usize;
@@ -1808,6 +2623,7 @@ impl FilterPipeline {
                         width = out_w;
                         height = out_h;
                         pixels = out;
+                        std::mem::swap(&mut cur_native_w, &mut cur_native_h);
                     }
                     RotationAngle::CustomDegrees => {
                         if custom_degrees.abs() >= 0.05 {
@@ -1893,6 +2709,7 @@ impl FilterPipeline {
                     r_offset,
                     g_offset,
                     b_offset,
+                    ..
                 } => {
                     let inv_gamma = 1.0 / gamma.max(0.1);
                     let mut gamma_lut = [0u8; 256];
@@ -1950,8 +2767,8 @@ impl FilterPipeline {
                         }
                     }
                 }
-                FilterKind::Sharpen { amount, .. } => {
-                    if width >= 3 && height >= 3 && *amount > 0.01 {
+                FilterKind::Sharpen { amount, mode, .. } => {
+                    if !mode.is_ai_deblur() && width >= 3 && height >= 3 && *amount > 0.01 {
                         let copy = pixels.clone();
                         let w = width as usize;
                         let h = height as usize;
@@ -1977,8 +2794,10 @@ impl FilterPipeline {
                         }
                     }
                 }
-                FilterKind::Denoise { luma_spatial, .. } => {
-                    if width >= 3 && height >= 3 && *luma_spatial > 0.1 {
+                FilterKind::Denoise {
+                    luma_spatial, mode, ..
+                } => {
+                    if !mode.is_ai_denoise() && width >= 3 && height >= 3 && *luma_spatial > 0.1 {
                         let copy = pixels.clone();
                         let w = width as usize;
                         let h = height as usize;
@@ -2246,6 +3065,8 @@ impl FilterPipeline {
                     width = nw;
                     height = nh;
                     pixels = dst;
+                    cur_native_w = ((cur_native_w / 2).max(2)) & !1;
+                    cur_native_h = ((cur_native_h / 2).max(2)) & !1;
                 }
                 FilterKind::BorderFill {
                     left,
@@ -2283,6 +3104,8 @@ impl FilterPipeline {
                         width = nw;
                         height = nh;
                         pixels = dst;
+                        cur_native_w = (cur_native_w + left + right).max(2) & !1;
+                        cur_native_h = (cur_native_h + top + bottom).max(2) & !1;
                     } else {
                         for y in 0..height {
                             for x in 0..width {
@@ -2368,17 +3191,15 @@ impl FilterPipeline {
                     width: rw,
                     height: rh,
                     show_border,
+                    ..
                 } => {
-                    apply_delogo_rgba(
-                        &mut pixels,
-                        width,
-                        height,
-                        *x,
-                        *y,
-                        *rw,
-                        *rh,
-                        *show_border,
-                    );
+                    let sx = width as f64 / cur_native_w as f64;
+                    let sy = height as f64 / cur_native_h as f64;
+                    let dx = ((*x as f64) * sx).round() as u32;
+                    let dy = ((*y as f64) * sy).round() as u32;
+                    let dw = ((*rw as f64) * sx).round().max(2.0) as u32;
+                    let dh = ((*rh as f64) * sy).round().max(2.0) as u32;
+                    apply_delogo_rgba(&mut pixels, width, height, dx, dy, dw, dh, *show_border);
                 }
                 FilterKind::LogoOverlay {
                     image_path,
@@ -2996,6 +3817,7 @@ mod tests {
             width: 100,
             height: 40,
             show_border: false,
+            use_ai_inpaint: false,
         });
         pipe.add(FilterKind::LogoOverlay {
             image_path: "/tmp/logo.png".into(),
@@ -3040,6 +3862,7 @@ mod tests {
             width: 10,
             height: 10,
             show_border: false,
+            use_ai_inpaint: false,
         });
         let (_, _, out) = delogo_only.apply_to_rgba(32, 32, rgba);
         let center = (15 * 32 + 15) * 4;
@@ -3130,6 +3953,492 @@ mod tests {
         assert_eq!(inst.end_frame, None);
         assert!(!inst.has_frame_range());
     }
+
+    #[test]
+    fn test_ai_super_res_plan_splits_pre_and_post_filters() {
+        // Exact 2x using fast video model with pre-crop and post brightness/contrast
+        let mut pipe = FilterPipeline::new();
+        pipe.add(FilterKind::Crop {
+            left: 40,
+            top: 20,
+            right: 40,
+            bottom: 20,
+        });
+        pipe.add(FilterKind::Resize {
+            width: 1200,
+            height: 680,
+            algorithm: ScalingAlgorithm::AiSuperResVideoFast,
+            spec_mode: ResizeSpecMode::Percentage,
+            scale_percent: 200.0,
+            aspect_mode: AspectRatioMode::KeepAspect,
+        });
+        pipe.add(FilterKind::BrightnessContrast {
+            brightness: 0.05,
+            contrast: 1.1,
+            gamma: 1.0,
+        });
+        assert!(pipe.has_ai_super_res());
+        let plan = pipe.build_ai_super_res_plan(1280, 720, None).unwrap();
+        assert_eq!(plan.ai_in_w, 1200);
+        assert_eq!(plan.ai_in_h, 680);
+        assert_eq!(plan.model_name, "realesr-animevideov3");
+        assert_eq!(plan.native_scale, 2);
+        assert_eq!(plan.ai_out_w, 2400);
+        assert_eq!(plan.ai_out_h, 1360);
+        assert_eq!(plan.final_w, 2400);
+        assert_eq!(plan.final_h, 1360);
+        assert!(plan.pre_vf.as_deref().unwrap().starts_with("crop="));
+        assert!(plan.post_vf.as_deref().unwrap().starts_with("eq="));
+
+        // Arbitrary target 1280x720 -> 1920x1080 with x4plus adds Lanczos refinement
+        let mut pipe2 = FilterPipeline::new();
+        pipe2.add(FilterKind::Resize {
+            width: 1920,
+            height: 1080,
+            algorithm: ScalingAlgorithm::AiSuperResPhoto,
+            spec_mode: ResizeSpecMode::Dimensions,
+            scale_percent: 100.0,
+            aspect_mode: AspectRatioMode::KeepAspect,
+        });
+        let plan2 = pipe2.build_ai_super_res_plan(1280, 720, None).unwrap();
+        assert_eq!(plan2.model_name, "realesrgan-x4plus");
+        assert_eq!(plan2.native_scale, 4);
+        assert_eq!(plan2.ai_out_w, 5120);
+        assert_eq!(plan2.ai_out_h, 2880);
+        assert_eq!(plan2.final_w, 1920);
+        assert_eq!(plan2.final_h, 1080);
+        assert!(plan2
+            .post_vf
+            .as_deref()
+            .unwrap()
+            .starts_with("scale=1920:1080:flags=lanczos"));
+    }
+
+    #[test]
+    fn test_ai_denoise_plan_splits_pre_and_post_filters() {
+        // 1. Native 1x CUNet denoise with pre-crop and post brightness/contrast
+        let mut pipe = FilterPipeline::new();
+        pipe.add(FilterKind::Crop {
+            left: 20,
+            top: 10,
+            right: 20,
+            bottom: 10,
+        });
+        pipe.add(FilterKind::Denoise {
+            luma_spatial: 4.0,
+            chroma_spatial: 3.0,
+            luma_temporal: 6.0,
+            chroma_temporal: 4.5,
+            mode: DenoiseMode::AiDenoiseFast,
+            ai_level: 2,
+        });
+        pipe.add(FilterKind::BrightnessContrast {
+            brightness: 0.02,
+            contrast: 1.05,
+            gamma: 1.0,
+        });
+        assert!(pipe.has_ai_denoise());
+        let plan = pipe.build_ai_denoise_plan(1280, 720, None).unwrap();
+        assert_eq!(plan.in_w, 1240);
+        assert_eq!(plan.in_h, 700);
+        assert_eq!(plan.model_dir_name, "models-cunet");
+        assert_eq!(plan.scale, 1);
+        assert_eq!(plan.noise_level, 2);
+        assert_eq!(plan.final_w, 1240);
+        assert_eq!(plan.final_h, 700);
+        assert!(plan.pre_vf.as_deref().unwrap().starts_with("crop="));
+        assert!(plan.post_vf.as_deref().unwrap().starts_with("eq="));
+
+        // 2. Photo 2x denoise prepends Lanczos downscale back to 1x before downstream filters
+        let mut pipe2 = FilterPipeline::new();
+        pipe2.add(FilterKind::Denoise {
+            luma_spatial: 4.0,
+            chroma_spatial: 3.0,
+            luma_temporal: 6.0,
+            chroma_temporal: 4.5,
+            mode: DenoiseMode::AiDenoisePhoto,
+            ai_level: 3,
+        });
+        pipe2.add(FilterKind::Resize {
+            width: 1920,
+            height: 1080,
+            algorithm: ScalingAlgorithm::AiSuperResPhoto,
+            spec_mode: ResizeSpecMode::Dimensions,
+            scale_percent: 100.0,
+            aspect_mode: AspectRatioMode::KeepAspect,
+        });
+        let plan2 = pipe2.build_ai_denoise_plan(1280, 720, None).unwrap();
+        assert_eq!(plan2.model_dir_name, "models-upconv_7_photo");
+        assert_eq!(plan2.scale, 2);
+        assert_eq!(plan2.noise_level, 3);
+        assert!(plan2
+            .post_vf
+            .as_deref()
+            .unwrap()
+            .starts_with("scale=1280:720:flags=lanczos,"));
+        let (s1, s2) = pipe2.split_after_first_ai_denoise(None).unwrap();
+        assert_eq!(s1.filters.len(), 1);
+        assert_eq!(s2.filters.len(), 1);
+        assert!(s1.has_ai_denoise());
+        assert!(s2.has_ai_super_res());
+    }
+
+    #[test]
+    fn test_onnx_pipeline_plan_and_backward_compat_json() {
+        // Legacy JSON without new AI fields must deserialize cleanly
+        let legacy_delogo = r#"{"Delogo":{"x":10,"y":20,"width":80,"height":30,"show_border":false}}"#;
+        let parsed: FilterKind = serde_json::from_str(legacy_delogo).unwrap();
+        assert!(matches!(
+            parsed,
+            FilterKind::Delogo {
+                use_ai_inpaint: false,
+                ..
+            }
+        ));
+
+        let legacy_color = r#"{"ColorAdjust":{"saturation":1.2,"gamma":1.0,"hue_degrees":0.0}}"#;
+        let parsed_color: FilterKind = serde_json::from_str(legacy_color).unwrap();
+        assert!(matches!(
+            parsed_color,
+            FilterKind::ColorAdjust {
+                ai_low_light: false,
+                ai_colorize: false,
+                ..
+            }
+        ));
+
+        // Combined pipeline: Flip -> AI Inpaint -> AI Low-Light + AI Colorize + Manual Sat -> AI Deblur -> Vignette
+        let mut pipe = FilterPipeline::new();
+        pipe.add(FilterKind::Flip {
+            horizontal: true,
+            vertical: false,
+        });
+        pipe.add(FilterKind::Delogo {
+            x: 50,
+            y: 40,
+            width: 120,
+            height: 60,
+            show_border: true,
+            use_ai_inpaint: true,
+        });
+        pipe.add(FilterKind::ColorAdjust {
+            saturation: 1.15,
+            gamma: 1.0,
+            hue_degrees: 0.0,
+            temperature: 0.0,
+            r_offset: 0.0,
+            g_offset: 0.0,
+            b_offset: 0.0,
+            ai_low_light: true,
+            ai_low_light_strength: 0.75,
+            ai_colorize: true,
+            ai_colorize_strength: 0.9,
+        });
+        pipe.add(FilterKind::Sharpen {
+            amount: 0.8,
+            mode: SharpenMode::AiDeblur,
+            radius: 5,
+            chroma_amount: 0.0,
+        });
+        pipe.add(FilterKind::Grayscale);
+
+        assert!(pipe.has_onnx_ai_filters());
+        let models = pipe.required_onnx_models(None);
+        assert_eq!(models.len(), 4);
+
+        let plan = pipe.build_onnx_pipeline_plan(1280, 720, None).unwrap();
+        assert_eq!(plan.pre_vf.as_deref(), Some("hflip"));
+        assert_eq!((plan.onnx_w, plan.onnx_h), (1280, 720));
+        assert_eq!(plan.ops.len(), 4);
+        assert!(matches!(plan.ops[0].kind, OnnxVideoOpKind::LamaInpaint { .. }));
+        assert!(matches!(plan.ops[1].kind, OnnxVideoOpKind::ZeroDceLowLight { .. }));
+        assert!(matches!(plan.ops[2].kind, OnnxVideoOpKind::DdColorColorize { .. }));
+        assert!(matches!(plan.ops[3].kind, OnnxVideoOpKind::NafnetDeblur { .. }));
+        let post_vf = plan.post_vf.as_deref().unwrap();
+        assert!(post_vf.contains("eq=saturation=1.150"));
+        assert!(post_vf.contains("format=gray") || post_vf.contains("hue=s=0"));
+
+        // Pure AI ColorAdjust with default manual sliders must NOT emit no-op eq filter
+        let mut color_ai_only = FilterPipeline::new();
+        color_ai_only.add(FilterKind::ColorAdjust {
+            saturation: 1.0,
+            gamma: 1.0,
+            hue_degrees: 0.0,
+            temperature: 0.0,
+            r_offset: 0.0,
+            g_offset: 0.0,
+            b_offset: 0.0,
+            ai_low_light: true,
+            ai_low_light_strength: 0.6,
+            ai_colorize: false,
+            ai_colorize_strength: 1.0,
+        });
+        let p2 = color_ai_only.build_onnx_pipeline_plan(640, 360, None).unwrap();
+        assert_eq!(p2.pre_vf, None);
+        assert_eq!(p2.post_vf, None);
+        assert_eq!(p2.ops.len(), 1);
+
+        // Strip ONNX keeps manual ColorAdjust + Flip + Grayscale only
+        let stripped = pipe.strip_onnx_filters();
+        assert!(!stripped.has_onnx_ai_filters());
+        let (s_fg, _, _) = stripped.to_ffmpeg_filtergraph(1280, 720);
+        let s_fg = s_fg.unwrap();
+        assert!(s_fg.contains("hflip"));
+        assert!(s_fg.contains("eq=saturation=1.150"));
+        assert!(!s_fg.contains("delogo"));
+    }
+
+    #[test]
+    fn test_ai_preview_splitting_and_strength_normalization() {
+        let mut pipe = FilterPipeline::new();
+        pipe.add(FilterKind::Flip {
+            horizontal: true,
+            vertical: false,
+        });
+        pipe.add(FilterKind::ColorAdjust {
+            saturation: 1.25,
+            gamma: 1.0,
+            hue_degrees: 0.0,
+            temperature: 0.0,
+            r_offset: 0.0,
+            g_offset: 0.0,
+            b_offset: 0.0,
+            ai_low_light: true,
+            ai_low_light_strength: 0.4,
+            ai_colorize: false,
+            ai_colorize_strength: 1.0,
+        });
+        pipe.add(FilterKind::Grayscale);
+
+        assert!(pipe.has_any_ai_video_filter());
+        assert!(pipe.has_active_ai_video_filter_at(0));
+        assert_eq!(pipe.single_strength_onnx_op_at(0), Some(0.4));
+
+        let norm = pipe.clone_with_normalized_ai_strengths();
+        assert_eq!(norm.single_strength_onnx_op_at(0), Some(1.0));
+
+        let (pre, ops, post) = pipe.split_for_onnx_preview(0).unwrap();
+        assert_eq!(pre.filters.len(), 1);
+        assert!(matches!(pre.filters[0].kind, FilterKind::Flip { .. }));
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(ops[0].kind, OnnxVideoOpKind::ZeroDceLowLight { .. }));
+        assert_eq!(post.filters.len(), 2);
+        assert!(!post.has_onnx_ai_filters());
+
+        // Adding a second ONNX op disables single-strength blend mode
+        pipe.add(FilterKind::Sharpen {
+            amount: 0.6,
+            mode: SharpenMode::AiDeblur,
+            radius: 5,
+            chroma_amount: 0.0,
+        });
+        assert_eq!(pipe.single_strength_onnx_op_at(0), None);
+    }
+
+    #[test]
+    fn test_delogo_cpu_preview_scales_native_coords_to_preview_resolution() {
+        let mut pipe = FilterPipeline::new();
+        pipe.add(FilterKind::Delogo {
+            x: 1677,
+            y: 842,
+            width: 123,
+            height: 114,
+            show_border: false,
+            use_ai_inpaint: false,
+        });
+        let (pw, ph) = (960usize, 540usize);
+        let mut rgba = vec![0u8; pw * ph * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[0] = 170;
+            px[1] = 145;
+            px[2] = 115;
+            px[3] = 255;
+        }
+        // Bright logo mark at scaled center (1677 + 61)/2 = 869, (842 + 57)/2 = 449
+        for y in 440..458 {
+            for x in 860..878 {
+                let off = (y * pw + x) * 4;
+                rgba[off] = 255;
+                rgba[off + 1] = 255;
+                rgba[off + 2] = 255;
+            }
+        }
+        let (_, _, out) = pipe.apply_to_rgba_scaled(960, 540, 1920, 1080, rgba, Some(0));
+        let center = (449 * pw + 869) * 4;
+        assert!(
+            (out[center] as i32 - 170).abs() <= 2
+                && (out[center + 1] as i32 - 145).abs() <= 2
+                && (out[center + 2] as i32 - 115).abs() <= 2,
+            "Expected scaled CPU DeLogo to erase logo at (869,449), got ({},{},{})",
+            out[center],
+            out[center + 1],
+            out[center + 2]
+        );
+    }
+}
+
+/// Kind of in-process ONNX AI video filter operation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OnnxVideoOpKind {
+    LamaInpaint {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
+    ZeroDceLowLight {
+        strength: f32,
+    },
+    DdColorColorize {
+        strength: f32,
+    },
+    NafnetDeblur {
+        strength: f32,
+    },
+}
+
+impl OnnxVideoOpKind {
+    pub fn model_filename(&self) -> &'static str {
+        match self {
+            Self::LamaInpaint { .. } => "lama_fp32.onnx",
+            Self::ZeroDceLowLight { .. } => "zero-dce-pp.onnx",
+            Self::DdColorColorize { .. } => "ddcolor-tiny-fp16.onnx",
+            Self::NafnetDeblur { .. } => "deblurring_nafnet_2025may.onnx",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::LamaInpaint { .. } => "LaMa AI Inpainting",
+            Self::ZeroDceLowLight { .. } => "Zero-DCE++ AI Low-Light",
+            Self::DdColorColorize { .. } => "DDColor AI Colorization",
+            Self::NafnetDeblur { .. } => "NAFNet AI Deblur",
+        }
+    }
+}
+
+/// Single scheduled in-process ONNX AI video filter op with optional virtual frame range.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnnxVideoOp {
+    pub kind: OnnxVideoOpKind,
+    pub start_frame: Option<u64>,
+    pub end_frame: Option<u64>,
+}
+
+impl OnnxVideoOp {
+    pub fn is_active_at(&self, virtual_frame: u64) -> bool {
+        self.start_frame.map_or(true, |lo| virtual_frame >= lo)
+            && self.end_frame.map_or(true, |hi| virtual_frame <= hi)
+    }
+}
+
+/// Execution plan for running one or more in-process ONNX AI video filters via raw RGBA pipes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnnxPipelinePlan {
+    pub pre_vf: Option<String>,
+    pub onnx_w: u32,
+    pub onnx_h: u32,
+    pub ops: Vec<OnnxVideoOp>,
+    pub post_vf: Option<String>,
+    pub final_w: u32,
+    pub final_h: u32,
+}
+
+impl FilterKind {
+    pub fn onnx_ops(&self) -> Vec<OnnxVideoOpKind> {
+        match self {
+            Self::Delogo {
+                x,
+                y,
+                width,
+                height,
+                use_ai_inpaint: true,
+                ..
+            } => vec![OnnxVideoOpKind::LamaInpaint {
+                x: *x,
+                y: *y,
+                width: *width,
+                height: *height,
+            }],
+            Self::ColorAdjust {
+                ai_low_light,
+                ai_low_light_strength,
+                ai_colorize,
+                ai_colorize_strength,
+                ..
+            } => {
+                let mut ops = Vec::new();
+                if *ai_low_light {
+                    ops.push(OnnxVideoOpKind::ZeroDceLowLight {
+                        strength: ai_low_light_strength.clamp(0.0, 1.0),
+                    });
+                }
+                if *ai_colorize {
+                    ops.push(OnnxVideoOpKind::DdColorColorize {
+                        strength: ai_colorize_strength.clamp(0.0, 1.0),
+                    });
+                }
+                ops
+            }
+            Self::Sharpen {
+                amount,
+                mode: SharpenMode::AiDeblur,
+                ..
+            } => vec![OnnxVideoOpKind::NafnetDeblur {
+                strength: amount.clamp(0.0, 1.0),
+            }],
+            _ => Vec::new(),
+        }
+    }
+}
+
+fn instance_overlaps_range(
+    instance: &FilterInstance,
+    segment_virtual_range: Option<(u64, u64)>,
+) -> bool {
+    let Some((seg_v_start, seg_v_end)) = segment_virtual_range else {
+        return true;
+    };
+    if seg_v_end <= seg_v_start {
+        return false;
+    }
+    if !instance.has_frame_range() {
+        return true;
+    }
+    let (opt_s, opt_e) = instance.normalized_range();
+    let seg_last = seg_v_end - 1;
+    let eff_s = opt_s.unwrap_or(0);
+    let eff_e = opt_e.unwrap_or(u64::MAX);
+    !(eff_e < seg_v_start || eff_s > seg_last)
+}
+
+/// Execution plan for running a `Denoise` filter backed by `waifu2x-ncnn-vulkan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiDenoisePlan {
+    pub pre_vf: Option<String>,
+    pub in_w: u32,
+    pub in_h: u32,
+    pub model_dir_name: &'static str,
+    pub noise_level: u8,
+    pub scale: u32,
+    pub post_vf: Option<String>,
+    pub final_w: u32,
+    pub final_h: u32,
+}
+
+/// Execution plan for running a `Resize` filter backed by `realesrgan-ncnn-vulkan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiSuperResPlan {
+    pub pre_vf: Option<String>,
+    pub ai_in_w: u32,
+    pub ai_in_h: u32,
+    pub model_name: &'static str,
+    pub native_scale: u32,
+    pub ai_out_w: u32,
+    pub ai_out_h: u32,
+    pub post_vf: Option<String>,
+    pub final_w: u32,
+    pub final_h: u32,
 }
 
 fn split_top_level_commas(expr: &str) -> Vec<&str> {

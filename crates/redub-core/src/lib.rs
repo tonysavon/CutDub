@@ -186,12 +186,32 @@ pub struct FrameEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FrameTimingMap {
     pub entries: Arc<Vec<FrameEntry>>,
+    /// Sorted, ascending frame indices of every entry flagged as a keyframe.
+    ///
+    /// Maintained in lockstep with `entries` (rebuilt by every constructor and by
+    /// `apply_local_keyframes`) so keyframe lookups can binary-search instead of
+    /// scanning every frame. `#[serde(default)]` keeps maps deserialized from older
+    /// project files working: the field defaults to empty and the lookup helpers fall
+    /// back to a linear scan when it is absent.
+    #[serde(default)]
+    keyframe_frames: Arc<Vec<u64>>,
     pub nominal_fps: Rational,
     pub time_base: Rational,
     pub is_vfr: bool,
 }
 
 impl FrameTimingMap {
+    /// Builds the sorted keyframe-index cache from an entry list.
+    fn build_keyframe_index(entries: &[FrameEntry]) -> Arc<Vec<u64>> {
+        let mut frames = Vec::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            if entry.is_keyframe {
+                frames.push(idx as u64);
+            }
+        }
+        Arc::new(frames)
+    }
+
     /// Creates a timing map from an explicit list of frame entries (e.g. from ffprobe packet/frame scan).
     pub fn from_entries(
         mut entries: Vec<FrameEntry>,
@@ -230,8 +250,10 @@ impl FrameTimingMap {
             false
         };
 
+        let keyframe_frames = Self::build_keyframe_index(&entries);
         Self {
             entries: Arc::new(entries),
+            keyframe_frames,
             nominal_fps,
             time_base,
             is_vfr,
@@ -265,8 +287,10 @@ impl FrameTimingMap {
                 packet_size_bytes: 0,
             });
         }
+        let keyframe_frames = Self::build_keyframe_index(&entries);
         Self {
             entries: Arc::new(entries),
+            keyframe_frames,
             nominal_fps,
             time_base,
             is_vfr: false,
@@ -321,6 +345,18 @@ impl FrameTimingMap {
         if self.entries.is_empty() || frame == 0 {
             return 0;
         }
+        if !self.keyframe_frames.is_empty() {
+            // Largest keyframe frame strictly below `max_idx`, mirroring the original
+            // `(0..max_idx).rev()` scan which excludes `max_idx` itself.
+            let max_idx = (frame as usize).min(self.entries.len() - 1);
+            let pos = self
+                .keyframe_frames
+                .partition_point(|&k| (k as usize) < max_idx);
+            if pos > 0 {
+                return self.keyframe_frames[pos - 1];
+            }
+            return 0;
+        }
         let max_idx = (frame as usize).min(self.entries.len() - 1);
         for idx in (0..max_idx).rev() {
             if self.entries[idx].is_keyframe {
@@ -335,6 +371,14 @@ impl FrameTimingMap {
         if self.entries.is_empty() {
             return 0;
         }
+        if !self.keyframe_frames.is_empty() {
+            // Smallest keyframe frame strictly above `frame`, mirroring the original
+            // `start..len` scan that begins at `frame + 1`.
+            let pos = self.keyframe_frames.partition_point(|&k| k <= frame);
+            if pos < self.keyframe_frames.len() {
+                return self.keyframe_frames[pos];
+            }
+        }
         let start = (frame as usize + 1).min(self.entries.len());
         for idx in start..self.entries.len() {
             if self.entries[idx].is_keyframe {
@@ -347,6 +391,15 @@ impl FrameTimingMap {
     /// Finds the keyframe at or immediately preceding `frame` (used for keyframe-accurate seeking and stream copy analysis).
     pub fn keyframe_at_or_before(&self, frame: u64) -> u64 {
         if self.entries.is_empty() {
+            return 0;
+        }
+        if !self.keyframe_frames.is_empty() {
+            // Largest keyframe frame at or before `frame`, mirroring the original
+            // inclusive `(0..=start).rev()` scan.
+            let pos = self.keyframe_frames.partition_point(|&k| k <= frame);
+            if pos > 0 {
+                return self.keyframe_frames[pos - 1];
+            }
             return 0;
         }
         let start = (frame as usize).min(self.entries.len() - 1);
@@ -413,6 +466,7 @@ impl FrameTimingMap {
         if let Some(first) = Arc::make_mut(&mut self.entries).first_mut() {
             first.is_keyframe = true;
         }
+        self.keyframe_frames = Self::build_keyframe_index(&self.entries);
     }
 }
 
@@ -1471,18 +1525,25 @@ impl Project {
         Ok(())
     }
 
-    /// Deletes the currently selected virtual frame range `[sel_start, sel_end)` from the timeline.
-    pub fn delete_selection(&mut self) -> Result<(), CoreError> {
+    /// Deletes the virtual frame range `[del_start, del_end)` from the timeline with Undo support.
+    fn delete_frame_range(
+        &mut self,
+        del_start: u64,
+        del_end: u64,
+        undo_label: String,
+    ) -> Result<u64, CoreError> {
         if !self.is_loaded() {
             return Err(CoreError::NoMediaLoaded);
         }
-        let (sel_start, sel_end) = self.selection_range().ok_or(CoreError::InvalidSelection)?;
         let total = self.total_frames();
-        if sel_start == 0 && sel_end >= total {
+        if del_start >= del_end || del_end > total {
+            return Err(CoreError::InvalidSelection);
+        }
+        if del_start == 0 && del_end >= total {
             return Err(CoreError::CannotDeleteEntireTimeline);
         }
 
-        self.push_undo(format!("Delete frames {}..{}", sel_start, sel_end - 1));
+        self.push_undo(undo_label);
 
         let mut new_segments = Vec::new();
         let mut cursor = 0u64;
@@ -1493,15 +1554,15 @@ impl Project {
             let seg_v_end = cursor + seg_len;
             cursor = seg_v_end;
 
-            // Entirely outside selection
-            if seg_v_end <= sel_start || seg_v_start >= sel_end {
+            // Entirely outside deletion range
+            if seg_v_end <= del_start || seg_v_start >= del_end {
                 new_segments.push(*seg);
                 continue;
             }
 
-            // Left portion before sel_start
-            if seg_v_start < sel_start {
-                let keep_left = sel_start - seg_v_start;
+            // Left portion before del_start
+            if seg_v_start < del_start {
+                let keep_left = del_start - seg_v_start;
                 new_segments.push(EditSegment {
                     source_id: seg.source_id,
                     start_frame: seg.start_frame,
@@ -1509,9 +1570,9 @@ impl Project {
                 });
             }
 
-            // Right portion after sel_end
-            if seg_v_end > sel_end {
-                let skip_from_seg_start = sel_end - seg_v_start;
+            // Right portion after del_end
+            if seg_v_end > del_end {
+                let skip_from_seg_start = del_end - seg_v_start;
                 new_segments.push(EditSegment {
                     source_id: seg.source_id,
                     start_frame: seg.start_frame + skip_from_seg_start,
@@ -1523,8 +1584,50 @@ impl Project {
         self.segments = merge_adjacent_segments(new_segments);
         self.selection_start = None;
         self.selection_end = None;
-        self.current_frame = sel_start.min(self.total_frames().saturating_sub(1));
+        self.current_frame = del_start.min(self.total_frames().saturating_sub(1));
+        Ok(del_end - del_start)
+    }
+
+    /// Deletes the currently selected virtual frame range `[sel_start, sel_end)` from the timeline.
+    pub fn delete_selection(&mut self) -> Result<(), CoreError> {
+        if !self.is_loaded() {
+            return Err(CoreError::NoMediaLoaded);
+        }
+        let (sel_start, sel_end) = self.selection_range().ok_or(CoreError::InvalidSelection)?;
+        self.delete_frame_range(
+            sel_start,
+            sel_end,
+            format!("Delete frames {}..{}", sel_start, sel_end - 1),
+        )?;
         Ok(())
+    }
+
+    /// Deletes the single virtual frame under the playhead (`self.current_frame`) with Undo support.
+    pub fn delete_current_frame(&mut self) -> Result<(), CoreError> {
+        if !self.is_loaded() {
+            return Err(CoreError::NoMediaLoaded);
+        }
+        let f = self.current_frame;
+        self.delete_frame_range(f, f + 1, format!("Delete frame #{f}"))?;
+        Ok(())
+    }
+
+    /// Deletes the active selection range if one exists, otherwise deletes the single frame
+    /// at the playhead (`self.current_frame`), returning the number of deleted frames.
+    pub fn delete_selection_or_current_frame(&mut self) -> Result<u64, CoreError> {
+        if !self.is_loaded() {
+            return Err(CoreError::NoMediaLoaded);
+        }
+        if let Some((sel_start, sel_end)) = self.selection_range() {
+            self.delete_frame_range(
+                sel_start,
+                sel_end,
+                format!("Delete frames {}..{}", sel_start, sel_end - 1),
+            )
+        } else {
+            let f = self.current_frame;
+            self.delete_frame_range(f, f + 1, format!("Delete frame #{f}"))
+        }
     }
 
     /// Trims the timeline so only the selected virtual frame range `[sel_start, sel_end)` remains.
@@ -2075,5 +2178,59 @@ mod tests {
 
         assert!(proj.undo());
         assert_eq!(proj.total_frames(), 100);
+    }
+
+    #[test]
+    fn test_delete_current_frame_without_selection() {
+        let mut proj = Project::from_primary_source(sample_source(10, 5));
+        assert!(proj.selection_range().is_none());
+
+        // Delete middle frame #5
+        proj.current_frame = 5;
+        assert_eq!(proj.delete_selection_or_current_frame().unwrap(), 1);
+        assert_eq!(proj.total_frames(), 9);
+        assert_eq!(proj.current_frame, 5);
+        assert_eq!(proj.resolve_frame(5).unwrap().source_frame, 6);
+
+        // Delete frame #0
+        proj.current_frame = 0;
+        proj.delete_current_frame().unwrap();
+        assert_eq!(proj.total_frames(), 8);
+        assert_eq!(proj.current_frame, 0);
+        assert_eq!(proj.resolve_frame(0).unwrap().source_frame, 1);
+
+        // Delete last frame (#7 -> source 9)
+        proj.current_frame = 7;
+        proj.delete_current_frame().unwrap();
+        assert_eq!(proj.total_frames(), 7);
+        assert_eq!(proj.current_frame, 6);
+        assert_eq!(proj.resolve_frame(6).unwrap().source_frame, 8);
+
+        // Undo restores last deleted frame
+        assert!(proj.undo());
+        assert_eq!(proj.total_frames(), 8);
+        assert_eq!(proj.current_frame, 7);
+        assert_eq!(proj.resolve_frame(7).unwrap().source_frame, 9);
+
+        // Selection takes precedence over single-frame delete
+        proj.current_frame = 1;
+        proj.set_mark_in();
+        proj.current_frame = 3;
+        proj.set_mark_out();
+        assert_eq!(proj.delete_selection_or_current_frame().unwrap(), 3);
+        assert_eq!(proj.total_frames(), 5);
+
+        // Redo/undo works properly across single and range deletions
+        assert!(proj.undo());
+        assert_eq!(proj.total_frames(), 8);
+        assert!(proj.redo());
+        assert_eq!(proj.total_frames(), 5);
+
+        // Cannot delete the last remaining frame
+        let mut single = Project::from_primary_source(sample_source(1, 1));
+        assert!(matches!(
+            single.delete_current_frame(),
+            Err(CoreError::CannotDeleteEntireTimeline)
+        ));
     }
 }

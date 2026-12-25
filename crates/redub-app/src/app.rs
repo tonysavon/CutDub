@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -11,13 +12,16 @@ use redub_core::{
     AudioExportMode, AudioWaveform, FrameTimingMap, Project, ResolvedFrame, TimestampUs,
 };
 use redub_export::{
-    execute_automation_script, is_lossless_or_pcm_audio_encoder,
+    detect_gpu_framegen_device, execute_automation_script, is_lossless_or_pcm_audio_encoder,
+    materialize_preview_rgba, recommend_gpu_optical_flow_quality,
     start_animated_gif_or_webp_export_job, start_audio_only_export_job, start_batch_queue,
-    start_export_job, start_image_sequence_export_job, start_split_by_markers_export_job,
-    AudioChannelMode, AudioProcessingMode, AutomationScript, BatchEvent, BatchItemStatus,
-    BatchJobHandle, BatchJobItem, ContainerFormat, CutDubWorkspace, EncodingPreset, ExportEvent,
-    ExportJobHandle, ExportSettings, KeyframeCutPolicy, VideoPixelFormat, VideoProcessingMode,
-    VideoRateControlMode,
+    start_export_job_with_preview, start_image_sequence_export_job,
+    start_split_by_markers_export_job, AiPreviewCache, AiPreviewCacheKey, AiPreviewRequest,
+    AiPreviewWorker, AudioChannelMode, AudioProcessingMode, AutomationScript, BatchEvent,
+    BatchItemStatus, BatchJobHandle, BatchJobItem, ContainerFormat, CutDubWorkspace,
+    EncodingPreset, ExportEvent, ExportJobHandle, ExportSettings, FrameInterpolationMethod,
+    FrameRateConversionMode, FrameRateSettings, GpuOpticalFlowQuality, KeyframeCutPolicy,
+    SourceFpsMode, VideoPixelFormat, VideoProcessingMode, VideoRateControlMode,
 };
 use redub_filters::{
     compute_rgba_scopes, AspectRatioMode, ConvolutionPreset, DeinterlaceEngine, DeinterlaceMode,
@@ -31,9 +35,15 @@ use redub_media::{
     AudioLoudnessReport, DetectedSceneMarker, FfmpegProcessDecoder, MediaCapabilities,
     QualityComparisonReport, SceneMarkerKind,
 };
-use redub_platform::{AppPaths, AppSettings, FfmpegBinaries};
+use redub_platform::{
+    read_installed_manifest, start_tool_download, start_tool_update_check, AiPreviewMode,
+    AppPaths, AppSettings, FfmpegBinaries, ManagedTool, ToolDownloadEvent, ToolDownloadHandle,
+    ToolUpdateCheckHandle, ToolUpdateInfo,
+};
 use redub_preview::{AudioPreviewPlayer, NavigationHint, PlaybackClock, PreviewEngine};
 use tracing::{error, info};
+
+type DecodedPreviewFrame = (usize, u64, u32, u32, Arc<Vec<u8>>);
 
 #[derive(Default)]
 struct PreviewLatency {
@@ -85,6 +95,57 @@ pub enum RightSidebarTab {
     Export,
     Batch,
     Edl,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum MenuCommand {
+    // File
+    OpenVideo,
+    AppendVideo,
+    GenerateSample,
+    OpenRecentFile(PathBuf),
+    LoadProject,
+    OpenRecentProject(PathBuf),
+    SaveProject,
+    SaveProjectAs,
+    Export,
+    Quit,
+    // Edit
+    Undo,
+    Redo,
+    MarkIn,
+    MarkOut,
+    ClearSelection,
+    SplitAtPlayhead,
+    DeleteSelection,
+    TrimToSelection,
+    ResetTimeline,
+    // View
+    SetLayout(PreviewLayoutMode),
+    SetZoom(PreviewZoom),
+    ToggleInspector,
+    // Video
+    SetProcessingMode(VideoProcessingMode),
+    ShowFilters,
+    ShowFrameRateDialog,
+    SaveSnapshot,
+    ShowExportSettings,
+    // Audio
+    AudioAllCopy,
+    AudioAllAac192,
+    AudioAllDisable,
+    ShowAudioTracks,
+    // Tools
+    GotoFrame,
+    ShowBatch,
+    ShowSceneDetector,
+    SaveAutomationScript,
+    RunAutomationScript,
+    ShowFfmpegInfo,
+    ScanPacketIndex,
+    // Help
+    ShowShortcuts,
+    ShowAbout,
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +207,13 @@ pub struct CutDubApp {
     show_goto_dialog: bool,
     goto_frame_input: String,
     goto_time_input: String,
+    show_framerate_dialog: bool,
+    framerate_draft: FrameRateSettings,
+    framerate_assume_input: String,
+    framerate_speed_input: String,
+    framerate_convert_input: String,
+    gpu_framegen_device: Option<String>,
+    gpu_auto_recommendation: Option<(GpuOpticalFlowQuality, f64)>,
     show_shortcuts_dialog: bool,
     show_ffmpeg_dialog: bool,
     show_about_dialog: bool,
@@ -165,6 +233,8 @@ pub struct CutDubApp {
     // Active export job
     export_job: Option<ExportJobHandle>,
     export_progress: Option<ActiveExportStatus>,
+    export_preview_texture: Option<TextureHandle>,
+    export_preview_time: Option<TimestampUs>,
     gif_fps: u32,
     gif_max_width: u32,
     gif_loop: bool,
@@ -173,6 +243,22 @@ pub struct CutDubApp {
     batch_items: Vec<BatchJobItem>,
     batch_output_dir: Option<PathBuf>,
     batch_job: Option<BatchJobHandle>,
+
+    // Managed external tool downloads & auto-updates (FFmpeg / RIFE AI / Real-ESRGAN / Waifu2x)
+    tool_download: Option<ToolDownloadHandle>,
+    tool_download_status: Option<(ManagedTool, String, u64, Option<u64>)>,
+    tool_update_check: Option<ToolUpdateCheckHandle>,
+    tool_updates: Vec<ToolUpdateInfo>,
+    pending_auto_updates: Vec<ManagedTool>,
+    last_update_check_error: Option<String>,
+    ai_preview_worker: Option<AiPreviewWorker>,
+    ai_preview_cache: AiPreviewCache,
+    last_decoded_frame: Option<DecodedPreviewFrame>,
+    ai_preview_generation: u64,
+    ai_preview_in_flight: Option<(u64, String)>,
+    ai_preview_debounce: Option<(u64, Instant)>,
+    ai_preview_applied_key: Option<(usize, u64, u64, AiPreviewMode)>,
+    ai_preview_badge: Option<String>,
 
     // Scene change, black-frame & audio silence detector
     scene_markers: Vec<DetectedSceneMarker>,
@@ -188,6 +274,9 @@ pub struct CutDubApp {
     timeline_pan_center: f32,
 
     status_banner: Option<(String, bool)>, // (message, is_error)
+
+    #[cfg(target_os = "macos")]
+    native_menu: Option<crate::native_menu::NativeMenu>,
 }
 
 impl CutDubApp {
@@ -199,13 +288,17 @@ impl CutDubApp {
         let settings = AppSettings::load(&paths);
         let presets = EncodingPreset::load_all(&paths.presets_file);
 
-        let discovery = FfmpegBinaries::discover(
+        let discovery = FfmpegBinaries::discover_all(
             settings.custom_ffmpeg_path.as_deref(),
             settings.custom_ffprobe_path.as_deref(),
+            settings.custom_rife_path.as_deref(),
+            settings.custom_realesrgan_path.as_deref(),
+            settings.custom_waifu2x_path.as_deref(),
         );
         let toolchain_error = discovery.as_ref().err().map(ToString::to_string);
         let show_ffmpeg_dialog = toolchain_error.is_some();
         let binaries = discovery.ok();
+        let gpu_framegen_device = detect_gpu_framegen_device();
 
         let capabilities = binaries
             .as_ref()
@@ -272,6 +365,13 @@ impl CutDubApp {
             show_goto_dialog: false,
             goto_frame_input: String::new(),
             goto_time_input: String::new(),
+            show_framerate_dialog: false,
+            framerate_draft: FrameRateSettings::default(),
+            framerate_assume_input: "24.000".to_string(),
+            framerate_speed_input: "1.00".to_string(),
+            framerate_convert_input: "60.000".to_string(),
+            gpu_framegen_device,
+            gpu_auto_recommendation: None,
             show_shortcuts_dialog: false,
             show_ffmpeg_dialog,
             show_about_dialog: false,
@@ -285,12 +385,28 @@ impl CutDubApp {
             show_bitrate_graph: true,
             export_job: None,
             export_progress: None,
+            export_preview_texture: None,
+            export_preview_time: None,
             gif_fps: 15,
             gif_max_width: 640,
             gif_loop: true,
             batch_items: Vec::new(),
             batch_output_dir: None,
             batch_job: None,
+            tool_download: None,
+            tool_download_status: None,
+            tool_update_check: None,
+            tool_updates: Vec::new(),
+            pending_auto_updates: Vec::new(),
+            last_update_check_error: None,
+            ai_preview_worker: None,
+            ai_preview_cache: AiPreviewCache::new(24),
+            last_decoded_frame: None,
+            ai_preview_generation: 0,
+            ai_preview_in_flight: None,
+            ai_preview_debounce: None,
+            ai_preview_applied_key: None,
+            ai_preview_badge: None,
             scene_markers: Vec::new(),
             scene_scan_rx: None,
             is_scanning_scenes: false,
@@ -301,10 +417,38 @@ impl CutDubApp {
             timeline_zoom: 1.0,
             timeline_pan_center: 0.5,
             status_banner: None,
+            #[cfg(target_os = "macos")]
+            native_menu: crate::native_menu::NativeMenu::new(&cc.egui_ctx),
         };
 
         if let Some(path) = initial_file {
             app.open_media_file(path);
+        }
+
+        // Daily throttled startup check for CutDub-managed tools (never touches system installs)
+        if app.settings.auto_check_tool_updates {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if now.saturating_sub(app.settings.last_tool_update_check_unix) >= 86_400 {
+                let mut managed = Vec::new();
+                if ManagedTool::Ffmpeg.primary_binary_present(&app.paths) {
+                    managed.push(ManagedTool::Ffmpeg);
+                }
+                if ManagedTool::Rife.primary_binary_present(&app.paths) {
+                    managed.push(ManagedTool::Rife);
+                }
+                if ManagedTool::RealEsrgan.primary_binary_present(&app.paths) {
+                    managed.push(ManagedTool::RealEsrgan);
+                }
+                if ManagedTool::Waifu2x.primary_binary_present(&app.paths) {
+                    managed.push(ManagedTool::Waifu2x);
+                }
+                if !managed.is_empty() {
+                    app.tool_update_check = Some(start_tool_update_check(app.paths.clone(), managed));
+                }
+            }
         }
 
         app
@@ -345,6 +489,12 @@ impl CutDubApp {
                 self.pending_preview = None;
                 self.preview_latency = None;
                 self.pending_preview_cache_hit = None;
+                self.ai_preview_cache.clear();
+                self.last_decoded_frame = None;
+                self.ai_preview_in_flight = None;
+                self.ai_preview_debounce = None;
+                self.ai_preview_applied_key = None;
+                self.ai_preview_badge = None;
                 self.has_full_timing_index = false;
                 self.probed_kf_window = None;
                 self.local_kf_rx = None;
@@ -531,18 +681,39 @@ impl CutDubApp {
             engine.sync_playhead(self.project.current_frame, false);
         }
 
-        match start_export_job(
+        match start_export_job_with_preview(
             bins,
             self.project.clone(),
             self.filters.clone(),
             self.export_settings.clone(),
             output_path,
+            self.settings.show_export_live_preview,
         ) {
             Ok(handle) => {
+                self.export_preview_texture = None;
+                self.export_preview_time = None;
+                let expected_duration = if self.export_settings.export_selection_only {
+                    if let Some((sel_start, sel_end)) = self.project.selection_range() {
+                        let start_pts = self
+                            .project
+                            .resolve_frame(sel_start)
+                            .map(|r| r.virtual_pts)
+                            .unwrap_or(TimestampUs::ZERO);
+                        let end_resolved = self.project.resolve_frame(sel_end.saturating_sub(1));
+                        let end_pts = end_resolved
+                            .map(|r| TimestampUs(r.virtual_pts.0 + r.duration_us))
+                            .unwrap_or_else(|| self.project.total_duration());
+                        TimestampUs((end_pts.0 - start_pts.0).max(1))
+                    } else {
+                        self.project.total_duration()
+                    }
+                } else {
+                    self.project.total_duration()
+                };
                 self.export_progress = Some(ActiveExportStatus {
                     fraction: 0.0,
                     encoded_time: TimestampUs::ZERO,
-                    total_duration: self.project.total_duration(),
+                    total_duration: expected_duration,
                     fps: 0.0,
                     speed: "starting...".into(),
                     size_bytes: 0,
@@ -556,7 +727,313 @@ impl CutDubApp {
         }
     }
 
+    fn reload_toolchain(&mut self) {
+        let discovery = FfmpegBinaries::discover_all(
+            self.settings.custom_ffmpeg_path.as_deref(),
+            self.settings.custom_ffprobe_path.as_deref(),
+            self.settings.custom_rife_path.as_deref(),
+            self.settings.custom_realesrgan_path.as_deref(),
+            self.settings.custom_waifu2x_path.as_deref(),
+        );
+        self.toolchain_error = discovery.as_ref().err().map(ToString::to_string);
+        if let Ok(bins) = discovery {
+            let caps = MediaCapabilities::detect(&bins);
+            if self.preview_engine.is_none() {
+                let decoder = FfmpegProcessDecoder::new(
+                    bins.clone(),
+                    self.settings.prefer_hardware_decode,
+                );
+                self.preview_engine = Some(PreviewEngine::new(
+                    decoder,
+                    self.settings.frame_cache_capacity,
+                ));
+                self.export_settings.use_hwaccel_decode =
+                    !caps.hwaccels.is_empty() && self.settings.prefer_hardware_decode;
+                if let Some(saved_enc) = self
+                    .settings
+                    .last_video_encoder
+                    .as_deref()
+                    .filter(|enc| caps.has_encoder(enc))
+                {
+                    self.export_settings
+                        .apply_recommended_defaults_for_encoder(saved_enc);
+                } else if let Some(first_enc) = caps.preferred_video_encoders().first() {
+                    self.export_settings.video_encoder = first_enc.name.clone();
+                }
+            }
+            self.capabilities = caps;
+            self.binaries = Some(bins);
+        }
+    }
+
+    fn trigger_tool_update_check(&mut self, manual: bool) {
+        if self.tool_update_check.is_some() {
+            return;
+        }
+        let tools = if manual {
+            vec![
+                ManagedTool::Ffmpeg,
+                ManagedTool::Rife,
+                ManagedTool::RealEsrgan,
+                ManagedTool::Waifu2x,
+            ]
+        } else {
+            let mut m = Vec::new();
+            if ManagedTool::Ffmpeg.primary_binary_present(&self.paths) {
+                m.push(ManagedTool::Ffmpeg);
+            }
+            if ManagedTool::Rife.primary_binary_present(&self.paths) {
+                m.push(ManagedTool::Rife);
+            }
+            if ManagedTool::RealEsrgan.primary_binary_present(&self.paths) {
+                m.push(ManagedTool::RealEsrgan);
+            }
+            if ManagedTool::Waifu2x.primary_binary_present(&self.paths) {
+                m.push(ManagedTool::Waifu2x);
+            }
+            m
+        };
+        if tools.is_empty() {
+            return;
+        }
+        self.last_update_check_error = None;
+        self.tool_update_check = Some(start_tool_update_check(self.paths.clone(), tools));
+    }
+
+    fn start_managed_tool_download(&mut self, tool: ManagedTool) {
+        if self.tool_download.is_some() {
+            return;
+        }
+        let handle = start_tool_download(self.paths.clone(), tool);
+        self.tool_download_status = Some((
+            tool,
+            format!("Preparing {} download…", tool.display_name()),
+            0,
+            None,
+        ));
+        self.tool_download = Some(handle);
+    }
+
     fn poll_background_tasks(&mut self, ctx: &Context) {
+        // 0. Poll managed tool downloader (FFmpeg / RIFE AI)
+        let mut finish_download: Option<Result<(ManagedTool, PathBuf), Option<String>>> = None;
+        if let Some(handle) = &self.tool_download {
+            let mut got_progress = false;
+            while let Ok(ev) = handle.receiver.try_recv() {
+                match ev {
+                    ToolDownloadEvent::Progress {
+                        stage,
+                        downloaded_bytes,
+                        total_bytes,
+                    } => {
+                        self.tool_download_status =
+                            Some((handle.tool, stage, downloaded_bytes, total_bytes));
+                        got_progress = true;
+                    }
+                    ToolDownloadEvent::Completed { tool, install_dir } => {
+                        finish_download = Some(Ok((tool, install_dir)));
+                        break;
+                    }
+                    ToolDownloadEvent::Failed(err) => {
+                        finish_download = Some(Err(Some(err)));
+                        break;
+                    }
+                    ToolDownloadEvent::Cancelled => {
+                        finish_download = Some(Err(None));
+                        break;
+                    }
+                }
+            }
+            if got_progress || finish_download.is_some() {
+                ctx.request_repaint();
+            }
+        }
+        if let Some(outcome) = finish_download {
+            self.tool_download = None;
+            self.tool_download_status = None;
+            match outcome {
+                Ok((tool, install_dir)) => {
+                    self.reload_toolchain();
+                    if let Some(info) = self.tool_updates.iter_mut().find(|i| i.tool == tool) {
+                        info.installed_version =
+                            read_installed_manifest(&self.paths, tool).map(|m| m.display_version);
+                        info.update_available = false;
+                    }
+                    if tool == ManagedTool::Rife
+                        && self.show_framerate_dialog
+                        && self
+                            .binaries
+                            .as_ref()
+                            .is_some_and(|b| b.rife_path.is_some())
+                    {
+                        self.framerate_draft.interpolation = FrameInterpolationMethod::AiRifeGpu;
+                    }
+                    self.set_status(
+                        format!(
+                            "Installed {} to {}",
+                            tool.display_name(),
+                            install_dir.display()
+                        ),
+                        false,
+                    );
+                }
+                Err(Some(err)) => {
+                    self.set_status(format!("Download failed: {err}"), true);
+                }
+                Err(None) => {
+                    self.set_status("Download cancelled.", false);
+                }
+            }
+        }
+
+        // 0b. Poll managed tool update checker
+        let mut check_finished: Option<Result<Vec<ToolUpdateInfo>, String>> = None;
+        if let Some(checker) = &self.tool_update_check {
+            if let Ok(res) = checker.receiver.try_recv() {
+                check_finished = Some(res);
+            }
+        }
+        if let Some(res) = check_finished {
+            ctx.request_repaint();
+            self.tool_update_check = None;
+            match res {
+                Ok(infos) => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    self.settings.last_tool_update_check_unix = now;
+                    let _ = self.settings.save(&self.paths);
+                    let updatable: Vec<ManagedTool> = infos
+                        .iter()
+                        .filter(|i| i.update_available)
+                        .map(|i| i.tool)
+                        .collect();
+                    self.tool_updates = infos;
+                    if !updatable.is_empty() {
+                        if self.settings.auto_update_managed_tools {
+                            for t in updatable {
+                                if !self.pending_auto_updates.contains(&t) {
+                                    self.pending_auto_updates.push(t);
+                                }
+                            }
+                        } else {
+                            let names: Vec<&str> =
+                                updatable.iter().map(|t| t.display_name()).collect();
+                            self.set_status(
+                                format!(
+                                    "Update available for {} — open Tools -> FFmpeg Toolchain to update.",
+                                    names.join(" & ")
+                                ),
+                                false,
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.last_update_check_error = Some(e);
+                }
+            }
+        }
+
+        // Start next queued auto-update when idle (never interrupt active export or batch jobs)
+        if !self.pending_auto_updates.is_empty()
+            && self.tool_download.is_none()
+            && self.export_job.is_none()
+            && self.batch_job.is_none()
+        {
+            let next_tool = self.pending_auto_updates.remove(0);
+            self.start_managed_tool_download(next_tool);
+        }
+        if self.tool_download.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        if self.tool_update_check.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
+        // 0c. Poll warm background AI preview worker (all 6 AI video filters)
+        let mut received_ai_responses = Vec::new();
+        if let Some(worker) = &self.ai_preview_worker {
+            while let Some(resp) = worker.try_recv() {
+                received_ai_responses.push(resp);
+            }
+        }
+        for resp in received_ai_responses {
+            let is_current = resp.generation == self.ai_preview_generation;
+            match resp.result {
+                Ok(entry) => {
+                    let is_proxy = entry.is_proxy;
+                    let label = entry.label.clone();
+                    let out_w = entry.width;
+                    let out_h = entry.height;
+                    let full_sig = entry.full_filter_sig;
+                    let proxy_mode = if is_proxy {
+                        AiPreviewMode::AutoFast
+                    } else {
+                        AiPreviewMode::AutoFull
+                    };
+                    self.ai_preview_cache.insert(resp.cache_key, entry);
+                    if is_current {
+                        self.ai_preview_in_flight = None;
+                        if let Some(cached) = self.ai_preview_cache.get(
+                            &resp.cache_key,
+                            if resp.strength_override.is_some() {
+                                None
+                            } else {
+                                Some(full_sig)
+                            },
+                        ) {
+                            let (mw, mh, rgba) = materialize_preview_rgba(
+                                cached,
+                                resp.strength_override,
+                                resp.virtual_frame,
+                            );
+                            if self.show_histogram {
+                                self.current_histogram = Some(compute_rgba_scopes(&rgba, mw, mh));
+                            }
+                            let img = ColorImage::from_rgba_unmultiplied(
+                                [mw as usize, mh as usize],
+                                &rgba,
+                            );
+                            self.output_texture = Some(ctx.load_texture(
+                                "cutdub_output_ai_filter_preview",
+                                img,
+                                TextureOptions::LINEAR,
+                            ));
+                            self.ai_preview_applied_key = Some((
+                                resp.cache_key.source_id,
+                                resp.cache_key.source_frame,
+                                full_sig,
+                                proxy_mode,
+                            ));
+                            self.ai_preview_badge = Some(if is_proxy {
+                                format!("AI · Proxy {}px", mw.max(mh))
+                            } else {
+                                "AI · Full Res".to_string()
+                            });
+                            self.set_status(
+                                format!("{label} preview ready ({out_w}×{out_h})"),
+                                false,
+                            );
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+                Err(e) => {
+                    if is_current {
+                        self.ai_preview_in_flight = None;
+                        self.ai_preview_badge = Some("AI Preview Error".to_string());
+                        self.set_status(format!("AI preview failed: {e}"), true);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
+        if self.ai_preview_in_flight.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+
         // 1. Poll background packet timing scanner
         if let Some(rx) = &self.timing_scan_rx {
             if let Ok((source_id, map)) = rx.try_recv() {
@@ -759,6 +1236,9 @@ impl CutDubApp {
         if clear_batch {
             self.batch_job = None;
         }
+        if self.batch_job.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         let mut clear_job = false;
         let mut pending_status: Option<(String, bool)> = None;
         if let Some(job) = &self.export_job {
@@ -781,6 +1261,26 @@ impl CutDubApp {
                             size_bytes,
                         });
                         ctx.request_repaint();
+                    }
+                    ExportEvent::PreviewFrame {
+                        width,
+                        height,
+                        rgba,
+                        encoded_time,
+                    } => {
+                        if self.settings.show_export_live_preview {
+                            let img = ColorImage::from_rgba_unmultiplied(
+                                [width as usize, height as usize],
+                                &rgba,
+                            );
+                            self.export_preview_texture = Some(ctx.load_texture(
+                                "cutdub_export_live_preview",
+                                img,
+                                TextureOptions::LINEAR,
+                            ));
+                            self.export_preview_time = Some(encoded_time);
+                            ctx.request_repaint();
+                        }
                     }
                     ExportEvent::Completed {
                         output_path,
@@ -820,6 +1320,11 @@ impl CutDubApp {
         if clear_job {
             self.export_job = None;
             self.export_progress = None;
+            self.export_preview_texture = None;
+            self.export_preview_time = None;
+        }
+        if self.export_job.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
 
         // 3. Drain incoming decoded frames first, synchronize playback clock against buffer readiness,
@@ -885,19 +1390,265 @@ impl CutDubApp {
     }
 
     fn filter_pipeline_signature(&self, virtual_frame: u64) -> u64 {
+        Self::filter_signature_for_pipeline(&self.filters, virtual_frame)
+    }
+
+    fn filter_signature_for_pipeline(pipeline: &FilterPipeline, virtual_frame: u64) -> u64 {
         // Lightweight deterministic signature for filter changes + per-frame active gating
-        let json = serde_json::to_string(&self.filters).unwrap_or_default();
+        let json = serde_json::to_string(pipeline).unwrap_or_default();
         let mut hash = 14695981039346656037u64;
         for b in json.bytes() {
             hash ^= b as u64;
             hash = hash.wrapping_mul(1099511628211);
         }
-        for f in &self.filters.filters {
+        for f in &pipeline.filters {
             let active_byte = u64::from(f.is_active_at_frame(virtual_frame));
             hash ^= active_byte;
             hash = hash.wrapping_mul(1099511628211);
         }
         hash
+    }
+
+    fn required_ai_models_installed_at(&self, virtual_frame: u64) -> bool {
+        let Some(bins) = &self.binaries else {
+            return false;
+        };
+        for f in &self.filters.filters {
+            if !f.is_active_at_frame(virtual_frame) {
+                continue;
+            }
+            if matches!(f.kind, FilterKind::Denoise { mode, .. } if mode.is_ai_denoise())
+                && bins.waifu2x_path.is_none()
+            {
+                return false;
+            }
+            if matches!(f.kind, FilterKind::Resize { algorithm, .. } if algorithm.is_ai_super_res())
+                && bins.realesrgan_path.is_none()
+            {
+                return false;
+            }
+            for op in f.kind.onnx_ops() {
+                let ok = match op {
+                    redub_filters::OnnxVideoOpKind::LamaInpaint { .. } => {
+                        bins.lama_model_path.is_some()
+                    }
+                    redub_filters::OnnxVideoOpKind::ZeroDceLowLight { .. } => {
+                        bins.zero_dce_model_path.is_some()
+                    }
+                    redub_filters::OnnxVideoOpKind::DdColorColorize { .. } => {
+                        bins.ddcolor_model_path.is_some()
+                    }
+                    redub_filters::OnnxVideoOpKind::NafnetDeblur { .. } => {
+                        bins.nafnet_model_path.is_some()
+                    }
+                };
+                if !ok {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn dispatch_ai_preview_request(
+        &mut self,
+        source_id: usize,
+        source_frame: u64,
+        virtual_frame: u64,
+        effective_mode: AiPreviewMode,
+        label: &str,
+    ) {
+        let Some(bins) = self.binaries.clone() else {
+            return;
+        };
+        let Some((dsid, dsf, sw, sh, src_rgba)) = self.last_decoded_frame.clone() else {
+            return;
+        };
+        if dsid != source_id || dsf != source_frame {
+            return;
+        }
+        let Some(clip) = self.project.source_by_id(source_id) else {
+            return;
+        };
+        let native_width = clip.width;
+        let native_height = clip.height;
+        let full_res_decode = if effective_mode == AiPreviewMode::AutoFull && sw < native_width {
+            let pts_secs = clip.timing.frame_to_timestamp(source_frame).as_seconds_f64();
+            Some((clip.path.clone(), clip.video_stream_index, pts_secs))
+        } else {
+            None
+        };
+        let full_sig = self.filter_pipeline_signature(virtual_frame);
+        let strength_opt = self.filters.single_strength_onnx_op_at(virtual_frame);
+        let base_sig = if strength_opt.is_some() {
+            let norm = self.filters.clone_with_normalized_ai_strengths();
+            Self::filter_signature_for_pipeline(&norm, virtual_frame)
+        } else {
+            full_sig
+        };
+        let cache_key = AiPreviewCacheKey {
+            source_id,
+            source_frame,
+            proxy_max_dim: effective_mode.proxy_max_dim(),
+            base_filter_sig: base_sig,
+        };
+        self.ai_preview_generation = self.ai_preview_generation.wrapping_add(1);
+        let generation = self.ai_preview_generation;
+        self.ai_preview_in_flight = Some((generation, label.to_string()));
+        self.ai_preview_debounce = None;
+        let worker = self
+            .ai_preview_worker
+            .get_or_insert_with(AiPreviewWorker::spawn);
+        worker.submit(AiPreviewRequest {
+            generation,
+            cache_key,
+            full_filter_sig: full_sig,
+            virtual_frame,
+            binaries: bins,
+            filters: self.filters.clone(),
+            src_width: sw,
+            src_height: sh,
+            native_width,
+            native_height,
+            full_res_decode,
+            src_rgba,
+            proxy_max_dim: effective_mode.proxy_max_dim(),
+            strength_blend_mode: strength_opt.is_some(),
+            strength_override: strength_opt,
+        });
+    }
+
+    fn update_auto_ai_preview(&mut self, ctx: &Context) {
+        let Some(resolved) = self.project.resolve_frame(self.project.current_frame) else {
+            self.ai_preview_badge = None;
+            self.ai_preview_debounce = None;
+            return;
+        };
+        if !self.filters.has_active_ai_video_filter_at(resolved.virtual_frame) {
+            self.ai_preview_badge = None;
+            self.ai_preview_debounce = None;
+            self.ai_preview_in_flight = None;
+            self.ai_preview_applied_key = None;
+            return;
+        }
+        if !self.required_ai_models_installed_at(resolved.virtual_frame) {
+            self.ai_preview_badge = Some("AI Model Not Installed".to_string());
+            self.ai_preview_debounce = None;
+            self.ai_preview_in_flight = None;
+            return;
+        }
+        let mode = self.settings.ai_preview_mode;
+        if mode == AiPreviewMode::Off {
+            self.ai_preview_debounce = None;
+            // Preserve badge only if a manual preview is currently shown for this frame/filter
+            let full_sig = self.filter_pipeline_signature(resolved.virtual_frame);
+            let manual_matches = self
+                .ai_preview_applied_key
+                .is_some_and(|(sid, sf, sig, _)| {
+                    sid == resolved.source_id && sf == resolved.source_frame && sig == full_sig
+                });
+            if !manual_matches && self.ai_preview_in_flight.is_none() {
+                self.ai_preview_badge = None;
+            }
+            return;
+        }
+        if self.playback.is_playing || self.export_job.is_some() {
+            self.ai_preview_debounce = None;
+            return;
+        }
+
+        let full_sig = self.filter_pipeline_signature(resolved.virtual_frame);
+        let applied_tuple = (resolved.source_id, resolved.source_frame, full_sig, mode);
+        if self.ai_preview_applied_key == Some(applied_tuple) {
+            return;
+        }
+
+        let strength_opt = self.filters.single_strength_onnx_op_at(resolved.virtual_frame);
+        let base_sig = if strength_opt.is_some() {
+            let norm = self.filters.clone_with_normalized_ai_strengths();
+            Self::filter_signature_for_pipeline(&norm, resolved.virtual_frame)
+        } else {
+            full_sig
+        };
+        let cache_key = AiPreviewCacheKey {
+            source_id: resolved.source_id,
+            source_frame: resolved.source_frame,
+            proxy_max_dim: mode.proxy_max_dim(),
+            base_filter_sig: base_sig,
+        };
+        let req_full = if strength_opt.is_some() {
+            None
+        } else {
+            Some(full_sig)
+        };
+        if let Some(entry) = self.ai_preview_cache.get(&cache_key, req_full) {
+            let is_proxy = entry.is_proxy;
+            let (mw, mh, rgba) =
+                materialize_preview_rgba(entry, strength_opt, resolved.virtual_frame);
+            if self.show_histogram {
+                self.current_histogram = Some(compute_rgba_scopes(&rgba, mw, mh));
+            }
+            let img = ColorImage::from_rgba_unmultiplied([mw as usize, mh as usize], &rgba);
+            self.output_texture = Some(ctx.load_texture(
+                "cutdub_output_ai_filter_preview",
+                img,
+                TextureOptions::LINEAR,
+            ));
+            self.ai_preview_applied_key = Some(applied_tuple);
+            self.ai_preview_debounce = None;
+            self.ai_preview_in_flight = None;
+            self.ai_preview_badge = Some(if is_proxy {
+                format!("AI · Proxy {}px", mw.max(mh))
+            } else {
+                "AI · Full Res".to_string()
+            });
+            return;
+        }
+
+        // Wait until the matching source frame RGBA is decoded in memory
+        let has_matching_rgba = self
+            .last_decoded_frame
+            .as_ref()
+            .is_some_and(|(sid, sf, _, _, _)| {
+                *sid == resolved.source_id && *sf == resolved.source_frame
+            });
+        if !has_matching_rgba {
+            return;
+        }
+
+        // Debounce key combining frame + full filter signature + mode
+        let debounce_key = full_sig
+            .wrapping_mul(31)
+            .wrapping_add(resolved.source_frame)
+            .wrapping_add((resolved.source_id as u64) << 32)
+            .wrapping_add(mode as u64);
+        let now = Instant::now();
+        match self.ai_preview_debounce {
+            Some((k, deadline)) if k == debounce_key => {
+                if now >= deadline {
+                    self.dispatch_ai_preview_request(
+                        resolved.source_id,
+                        resolved.source_frame,
+                        resolved.virtual_frame,
+                        mode,
+                        "AI Preview",
+                    );
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(60));
+                }
+            }
+            _ => {
+                // New frame or filter tweak: invalidate stale in-flight result and schedule debounce
+                if self.ai_preview_in_flight.is_some() {
+                    self.ai_preview_generation = self.ai_preview_generation.wrapping_add(1);
+                    self.ai_preview_in_flight = None;
+                }
+                self.ai_preview_debounce =
+                    Some((debounce_key, now + Duration::from_millis(250)));
+                ctx.request_repaint_after(Duration::from_millis(60));
+            }
+        }
     }
 
     fn update_preview_textures(&mut self, ctx: &Context) {
@@ -925,6 +1676,7 @@ impl CutDubApp {
         engine.sync_playhead(resolved.source_frame, self.playback.is_playing);
 
         if self.displayed_frame_key == Some(target_key) && !self.playback.is_playing {
+            self.update_auto_ai_preview(ctx);
             return;
         }
 
@@ -939,6 +1691,14 @@ impl CutDubApp {
             engine.request_frame(clip, resolved.source_frame, self.playback.is_playing)
         {
             if self.displayed_frame_key != Some(target_key) {
+                self.last_decoded_frame = Some((
+                    resolved.source_id,
+                    resolved.source_frame,
+                    decoded.width,
+                    decoded.height,
+                    Arc::clone(&decoded.rgba),
+                ));
+                self.ai_preview_applied_key = None;
                 let requested_at = self.pending_preview.map(|(_, at)| at).unwrap_or_else(Instant::now);
                 let mut sample = PreviewLatency {
                     wait_ms: requested_at.elapsed().as_secs_f64() * 1000.0,
@@ -960,9 +1720,11 @@ impl CutDubApp {
                 // Compute Output preview (applying active filters when in Full Processing mode or when filters are enabled)
                 if !self.filters.is_empty() {
                     let filters_started = Instant::now();
-                    let (out_w, out_h, out_rgba) = self.filters.apply_to_rgba_at_frame(
+                    let (out_w, out_h, out_rgba) = self.filters.apply_to_rgba_scaled(
                         decoded.width,
                         decoded.height,
+                        clip.width,
+                        clip.height,
                         (*decoded.rgba).clone(),
                         Some(resolved.virtual_frame),
                     );
@@ -1011,6 +1773,7 @@ impl CutDubApp {
                 self.pending_preview_cache_hit = None;
                 self.preview_latency = Some(sample);
             }
+            self.update_auto_ai_preview(ctx);
         } else {
             // Decode is in flight on worker thread; schedule repaint so we pick it up promptly
             ctx.request_repaint_after(Duration::from_millis(12));
@@ -1042,45 +1805,123 @@ impl CutDubApp {
         }
     }
 
+    fn native_menu_active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.native_menu.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    fn delete_selection_or_current_frame(&mut self) {
+        if !self.project.is_loaded() {
+            return;
+        }
+        self.playback.pause();
+        let had_selection = self.project.selection_range().is_some();
+        let target_frame = self.project.current_frame;
+        match self.project.delete_selection_or_current_frame() {
+            Ok(deleted_count) => {
+                if had_selection {
+                    self.set_status(
+                        format!("Deleted {deleted_count} selected frame(s)"),
+                        false,
+                    );
+                } else {
+                    self.set_status(format!("Deleted frame #{target_frame}"), false);
+                }
+            }
+            Err(e) => self.set_status(e.to_string(), true),
+        }
+    }
+
+    fn open_frame_rate_dialog(&mut self) {
+        self.framerate_draft = self.export_settings.frame_rate.clone();
+        let src_fps = self
+            .project
+            .primary_source()
+            .map(|s| s.timing.nominal_fps.as_f64())
+            .filter(|&f| f.is_finite() && f > 0.01)
+            .unwrap_or(30.0);
+        self.framerate_assume_input = match self.framerate_draft.source_mode {
+            SourceFpsMode::AssumeFps(f) => format!("{f:.3}"),
+            _ => format!("{src_fps:.3}"),
+        };
+        self.framerate_speed_input = match self.framerate_draft.source_mode {
+            SourceFpsMode::SpeedMultiplier(m) => format!("{m:.3}"),
+            _ => "1.000".to_string(),
+        };
+        self.framerate_convert_input = match self.framerate_draft.conversion_mode {
+            FrameRateConversionMode::ConvertToFps(f) => format!("{f:.3}"),
+            _ => {
+                if let Some(legacy) = self.export_settings.custom_fps.filter(|&f| f > 0.0) {
+                    format!("{legacy:.3}")
+                } else {
+                    format!("{:.3}", (src_fps * 2.0).min(240.0))
+                }
+            }
+        };
+        if self.gpu_framegen_device.is_some() && self.gpu_auto_recommendation.is_none() {
+            self.gpu_auto_recommendation = recommend_gpu_optical_flow_quality();
+        }
+        self.show_framerate_dialog = true;
+    }
+
     fn handle_keyboard_shortcuts(&mut self, ctx: &Context) {
         if ctx.wants_keyboard_input() {
             return;
         }
 
+        let native_menu = self.native_menu_active();
         let input_started = Instant::now();
         let previous_frame = self.project.current_frame;
+        let previous_resolved = self
+            .project
+            .resolve_frame(previous_frame)
+            .map(|r| (r.source_id, r.source_frame));
         let mut open_dialog = false;
         let mut trigger_export = false;
         let mut trigger_snapshot = false;
+        let mut open_framerate_dialog = false;
+        let mut trigger_delete = false;
         let preview_ready = self.project.resolve_frame(self.project.current_frame)
             .is_some_and(|resolved| self.displayed_frame_key
                 .is_some_and(|(source_id, frame, _)|
                     source_id == resolved.source_id && frame == resolved.source_frame));
         ctx.input_mut(|i| {
-            // File / Project shortcuts
-            if i.consume_key(Modifiers::COMMAND, Key::O) {
-                open_dialog = true;
-            }
-            if i.consume_key(Modifiers::COMMAND, Key::E) {
-                trigger_export = true;
-            }
-            if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S) {
-                trigger_snapshot = true;
-            }
-            if i.consume_key(Modifiers::COMMAND, Key::G) {
-                self.show_goto_dialog = true;
-            }
-            if i.consume_key(Modifiers::COMMAND, Key::F) {
-                self.show_right_sidebar = true;
-                self.active_sidebar_tab = RightSidebarTab::Filters;
+            // File / Project shortcuts (owned by the native menu bar on macOS)
+            if !native_menu {
+                if i.consume_key(Modifiers::COMMAND, Key::O) {
+                    open_dialog = true;
+                }
+                if i.consume_key(Modifiers::COMMAND, Key::E) {
+                    trigger_export = true;
+                }
+                if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S) {
+                    trigger_snapshot = true;
+                }
+                if i.consume_key(Modifiers::COMMAND, Key::G) {
+                    self.show_goto_dialog = true;
+                    focus_dialog_viewport(ctx, "cutdub_dialog_goto");
+                }
+                if i.consume_key(Modifiers::COMMAND, Key::F) {
+                    self.show_right_sidebar = true;
+                    self.active_sidebar_tab = RightSidebarTab::Filters;
+                }
+                if i.consume_key(Modifiers::COMMAND, Key::R) {
+                    open_framerate_dialog = true;
+                }
             }
 
-            // Undo / Redo
-            if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+            // Undo / Redo (Cmd+Y has no native accelerator so it remains handled here)
+            if (!native_menu && i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z))
                 || i.consume_key(Modifiers::COMMAND, Key::Y)
             {
                 self.project.redo();
-            } else if i.consume_key(Modifiers::COMMAND, Key::Z) {
+            } else if !native_menu && i.consume_key(Modifiers::COMMAND, Key::Z) {
                 self.project.undo();
             }
 
@@ -1211,35 +2052,42 @@ impl CutDubApp {
                     Err(e) => self.set_status(format!("Split: {e}"), true),
                 }
             }
-            if i.consume_key(Modifiers::COMMAND, Key::S) {
-                if self.project.is_loaded() {
-                    if let Some(p) = self.current_project_path.clone() {
-                        self.save_workspace_to_path(p);
-                    } else {
-                        self.trigger_save_project_dialog();
-                    }
+            if !native_menu && i.consume_key(Modifiers::COMMAND, Key::S) && self.project.is_loaded()
+            {
+                if let Some(p) = self.current_project_path.clone() {
+                    self.save_workspace_to_path(p);
+                } else {
+                    self.trigger_save_project_dialog();
                 }
             }
 
-            // Delete selection: Delete or Backspace
+            // Delete selection, or current frame at playhead if nothing is selected (VirtualDub style)
             if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
-                if let Err(e) = self.project.delete_selection() {
-                    self.status_banner = Some((e.to_string(), true));
-                }
+                trigger_delete = true;
             }
 
             // Trim to selection: Cmd/Ctrl + T
-            if i.consume_key(Modifiers::COMMAND, Key::T) {
+            if !native_menu && i.consume_key(Modifiers::COMMAND, Key::T) {
                 if let Err(e) = self.project.trim_to_selection() {
                     self.status_banner = Some((e.to_string(), true));
                 }
             }
         });
-        if self.project.current_frame != previous_frame {
-            if let Some(resolved) = self.project.resolve_frame(self.project.current_frame) {
-                self.pending_preview = Some(((resolved.source_id, resolved.source_frame), input_started));
+        if trigger_delete {
+            self.delete_selection_or_current_frame();
+        }
+        let current_resolved = self
+            .project
+            .resolve_frame(self.project.current_frame)
+            .map(|r| (r.source_id, r.source_frame));
+        if self.project.current_frame != previous_frame || current_resolved != previous_resolved {
+            if let Some((source_id, source_frame)) = current_resolved {
+                self.pending_preview = Some(((source_id, source_frame), input_started));
                 self.pending_preview_cache_hit = None;
             }
+        }
+        if open_framerate_dialog {
+            self.open_frame_rate_dialog();
         }
         if open_dialog {
             if let Some(path) = rfd::FileDialog::new()
@@ -1311,21 +2159,297 @@ impl CutDubApp {
         }
     }
 
+    fn save_automation_script_dialog(&mut self) {
+        if let Some(script_path) = rfd::FileDialog::new()
+            .set_file_name("workflow.cutdub-script.json")
+            .add_filter("CutDub Automation Script", &["json"])
+            .save_file()
+        {
+            let out_ext = self.export_settings.container.extension();
+            let default_out = script_path.with_extension(out_ext);
+            if let Some(script) = AutomationScript::from_current_session(
+                "Exported Session Script",
+                &self.project,
+                &self.filters,
+                &self.export_settings,
+                default_out,
+            ) {
+                match script.save_to_file(&script_path) {
+                    Ok(()) => self.set_status(
+                        format!("Saved automation script '{}'", script_path.display()),
+                        false,
+                    ),
+                    Err(e) => self.set_status(format!("Failed to save script: {e}"), true),
+                }
+            }
+        }
+    }
+
+    fn run_automation_script_dialog(&mut self) {
+        if let Some(script_path) = rfd::FileDialog::new()
+            .add_filter("CutDub Automation Script", &["json"])
+            .pick_file()
+        {
+            if let Some(bins) = self.binaries.clone() {
+                match AutomationScript::load_from_file(&script_path) {
+                    Ok(script) => match execute_automation_script(&bins, &script) {
+                        Ok(dur) => self.set_status(
+                            format!(
+                                "Executed script '{}' -> '{}' ({})",
+                                script.name,
+                                script.output_path.display(),
+                                dur
+                            ),
+                            false,
+                        ),
+                        Err(e) => self.set_status(format!("Script execution error: {e}"), true),
+                    },
+                    Err(e) => self.set_status(format!("Invalid script file: {e}"), true),
+                }
+            }
+        }
+    }
+
+    fn start_packet_and_waveform_scan(&mut self) {
+        if let (Some(bins), Some(src)) =
+            (self.binaries.clone(), self.project.primary_source().cloned())
+        {
+            let (tx, rx) = mpsc::channel();
+            self.timing_scan_rx = Some(rx);
+            self.is_scanning_timing = true;
+            let path = src.path.clone();
+            let nominal_fps = src.timing.nominal_fps;
+            let time_base = src.timing.time_base;
+            let bins_t = bins.clone();
+            let path_t = path.clone();
+            thread::spawn(move || {
+                if let Ok(map) =
+                    probe_packet_timing_map(&bins_t, &path_t, nominal_fps, time_base)
+                {
+                    let _ = tx.send((0, map));
+                }
+            });
+            if let Some(first_audio) = src.audio_streams.first() {
+                let stream_idx = first_audio.stream_index;
+                let (w_tx, w_rx) = mpsc::channel();
+                self.waveform_rx = Some(w_rx);
+                thread::spawn(move || {
+                    if let Ok(wf) = extract_audio_waveform(&bins, &path, stream_idx, 512) {
+                        let _ = w_tx.send((0, wf));
+                    }
+                });
+            }
+            self.set_status("Started background packet & waveform scan...", false);
+        }
+    }
+
+    pub(crate) fn execute_menu_command(&mut self, ctx: &Context, cmd: MenuCommand) {
+        match cmd {
+            MenuCommand::OpenVideo => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter(
+                        "Video Files",
+                        &["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "flv"],
+                    )
+                    .pick_file()
+                {
+                    self.open_media_file(path);
+                }
+            }
+            MenuCommand::AppendVideo => {
+                if !self.project.is_loaded() {
+                    return;
+                }
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Video Files", &["mp4", "mkv", "mov", "avi", "webm"])
+                    .pick_file()
+                {
+                    self.append_media_file(path);
+                }
+            }
+            MenuCommand::GenerateSample => self.generate_and_load_sample_video(),
+            MenuCommand::OpenRecentFile(path) => self.open_media_file(path),
+            MenuCommand::LoadProject => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("CutDub Project", &["json"])
+                    .pick_file()
+                {
+                    self.load_workspace_from_path(path);
+                }
+            }
+            MenuCommand::OpenRecentProject(path) => self.load_workspace_from_path(path),
+            MenuCommand::SaveProject => {
+                if !self.project.is_loaded() {
+                    return;
+                }
+                if let Some(p) = self.current_project_path.clone() {
+                    self.save_workspace_to_path(p);
+                } else {
+                    self.trigger_save_project_dialog();
+                }
+            }
+            MenuCommand::SaveProjectAs => {
+                if !self.project.is_loaded() {
+                    return;
+                }
+                self.trigger_save_project_dialog();
+            }
+            MenuCommand::Export => {
+                if !self.project.is_loaded() || self.export_job.is_some() {
+                    return;
+                }
+                self.trigger_export_dialog();
+            }
+            MenuCommand::Quit => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            MenuCommand::Undo => {
+                self.project.undo();
+            }
+            MenuCommand::Redo => {
+                self.project.redo();
+            }
+            MenuCommand::MarkIn => {
+                if self.project.is_loaded() {
+                    self.project.set_mark_in();
+                }
+            }
+            MenuCommand::MarkOut => {
+                if self.project.is_loaded() {
+                    self.project.set_mark_out();
+                }
+            }
+            MenuCommand::ClearSelection => {
+                if self.project.selection_range().is_some() {
+                    self.project.clear_selection();
+                }
+            }
+            MenuCommand::SplitAtPlayhead => {
+                if !self.project.is_loaded() {
+                    return;
+                }
+                match self.project.split_at_current_frame() {
+                    Ok(()) => self.set_status(
+                        format!("Split segment at frame #{}", self.project.current_frame),
+                        false,
+                    ),
+                    Err(e) => self.set_status(format!("Split: {e}"), true),
+                }
+            }
+            MenuCommand::DeleteSelection => {
+                self.delete_selection_or_current_frame();
+            }
+            MenuCommand::TrimToSelection => {
+                if self.project.selection_range().is_none() {
+                    return;
+                }
+                if let Err(e) = self.project.trim_to_selection() {
+                    self.set_status(e.to_string(), true);
+                }
+            }
+            MenuCommand::ResetTimeline => {
+                if self.project.is_loaded() {
+                    self.project.reset_timeline();
+                }
+            }
+            MenuCommand::SetLayout(layout) => self.preview_layout = layout,
+            MenuCommand::SetZoom(zoom) => self.preview_zoom = zoom,
+            MenuCommand::ToggleInspector => {
+                self.show_right_sidebar = !self.show_right_sidebar;
+            }
+            MenuCommand::SetProcessingMode(mode) => {
+                self.export_settings.processing_mode = mode;
+            }
+            MenuCommand::ShowFilters => {
+                self.show_right_sidebar = true;
+                self.active_sidebar_tab = RightSidebarTab::Filters;
+            }
+            MenuCommand::ShowFrameRateDialog => {
+                self.open_frame_rate_dialog();
+            }
+            MenuCommand::SaveSnapshot => {
+                if self.project.is_loaded() {
+                    self.trigger_snapshot_dialog();
+                }
+            }
+            MenuCommand::ShowExportSettings => {
+                self.show_right_sidebar = true;
+                self.active_sidebar_tab = RightSidebarTab::Export;
+            }
+            MenuCommand::AudioAllCopy => {
+                for cfg in &mut self.project.audio_configs {
+                    cfg.mode = AudioExportMode::DirectStreamCopy;
+                }
+            }
+            MenuCommand::AudioAllAac192 => {
+                for cfg in &mut self.project.audio_configs {
+                    cfg.mode = AudioExportMode::ReEncode {
+                        codec: "aac".into(),
+                        bitrate_kbps: 192,
+                    };
+                }
+            }
+            MenuCommand::AudioAllDisable => {
+                for cfg in &mut self.project.audio_configs {
+                    cfg.mode = AudioExportMode::Disabled;
+                }
+            }
+            MenuCommand::ShowAudioTracks => {
+                self.show_right_sidebar = true;
+                self.active_sidebar_tab = RightSidebarTab::Streams;
+            }
+            MenuCommand::GotoFrame => {
+                self.goto_frame_input = self.project.current_frame.to_string();
+                self.goto_time_input = self
+                    .project
+                    .resolve_frame(self.project.current_frame)
+                    .map(|r| r.virtual_pts.format_hms_millis())
+                    .unwrap_or_else(|| "00:00:00.000".into());
+                self.show_goto_dialog = true;
+                focus_dialog_viewport(ctx, "cutdub_dialog_goto");
+            }
+            MenuCommand::ShowBatch => {
+                self.show_right_sidebar = true;
+                self.active_sidebar_tab = RightSidebarTab::Batch;
+            }
+            MenuCommand::ShowSceneDetector => {
+                self.show_right_sidebar = true;
+                self.active_sidebar_tab = RightSidebarTab::Edl;
+            }
+            MenuCommand::SaveAutomationScript => {
+                if self.project.is_loaded() {
+                    self.save_automation_script_dialog();
+                }
+            }
+            MenuCommand::RunAutomationScript => self.run_automation_script_dialog(),
+            MenuCommand::ShowFfmpegInfo => {
+                self.show_ffmpeg_dialog = true;
+                focus_dialog_viewport(ctx, "cutdub_dialog_ffmpeg");
+            }
+            MenuCommand::ScanPacketIndex => {
+                if self.project.is_loaded() && !self.is_scanning_timing {
+                    self.start_packet_and_waveform_scan();
+                }
+            }
+            MenuCommand::ShowShortcuts => {
+                self.show_shortcuts_dialog = true;
+                focus_dialog_viewport(ctx, "cutdub_dialog_shortcuts");
+            }
+            MenuCommand::ShowAbout => {
+                self.show_about_dialog = true;
+                focus_dialog_viewport(ctx, "cutdub_dialog_about");
+            }
+        }
+    }
+
     fn render_menu_bar(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
         egui::menu::bar(ui, |ui| {
             // FILE MENU
             ui.menu_button("File", |ui| {
                 if ui.button("Open Video File... (Cmd/Ctrl+O)").clicked() {
                     ui.close_menu();
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter(
-                            "Video Files",
-                            &["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "flv"],
-                        )
-                        .pick_file()
-                    {
-                        self.open_media_file(path);
-                    }
+                    self.execute_menu_command(&ctx, MenuCommand::OpenVideo);
                 }
                 if ui
                     .add_enabled(
@@ -1335,16 +2459,11 @@ impl CutDubApp {
                     .clicked()
                 {
                     ui.close_menu();
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Video Files", &["mp4", "mkv", "mov", "avi", "webm"])
-                        .pick_file()
-                    {
-                        self.append_media_file(path);
-                    }
+                    self.execute_menu_command(&ctx, MenuCommand::AppendVideo);
                 }
                 if ui.button("Generate & Load Sample Test Video").clicked() {
                     ui.close_menu();
-                    self.generate_and_load_sample_video();
+                    self.execute_menu_command(&ctx, MenuCommand::GenerateSample);
                 }
 
                 ui.separator();
@@ -1357,7 +2476,7 @@ impl CutDubApp {
                             let label = path.display().to_string();
                             if ui.button(label).clicked() {
                                 ui.close_menu();
-                                self.open_media_file(path);
+                                self.execute_menu_command(&ctx, MenuCommand::OpenRecentFile(path));
                             }
                         }
                     }
@@ -1366,12 +2485,7 @@ impl CutDubApp {
                 ui.separator();
                 if ui.button("Load Project (.cutdub.json)...").clicked() {
                     ui.close_menu();
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("CutDub Project", &["json"])
-                        .pick_file()
-                    {
-                        self.load_workspace_from_path(path);
-                    }
+                    self.execute_menu_command(&ctx, MenuCommand::LoadProject);
                 }
                 ui.menu_button("Recent Projects", |ui| {
                     let recents = self.settings.recent_projects.clone();
@@ -1382,7 +2496,7 @@ impl CutDubApp {
                             let label = path.display().to_string();
                             if ui.button(label).clicked() {
                                 ui.close_menu();
-                                self.load_workspace_from_path(path);
+                                self.execute_menu_command(&ctx, MenuCommand::OpenRecentProject(path));
                             }
                         }
                     }
@@ -1395,11 +2509,7 @@ impl CutDubApp {
                     .clicked()
                 {
                     ui.close_menu();
-                    if let Some(p) = self.current_project_path.clone() {
-                        self.save_workspace_to_path(p);
-                    } else {
-                        self.trigger_save_project_dialog();
-                    }
+                    self.execute_menu_command(&ctx, MenuCommand::SaveProject);
                 }
                 if ui
                     .add_enabled(
@@ -1409,7 +2519,7 @@ impl CutDubApp {
                     .clicked()
                 {
                     ui.close_menu();
-                    self.trigger_save_project_dialog();
+                    self.execute_menu_command(&ctx, MenuCommand::SaveProjectAs);
                 }
 
                 ui.separator();
@@ -1421,12 +2531,13 @@ impl CutDubApp {
                     .clicked()
                 {
                     ui.close_menu();
-                    self.trigger_export_dialog();
+                    self.execute_menu_command(&ctx, MenuCommand::Export);
                 }
 
                 ui.separator();
                 if ui.button("Quit").clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    ui.close_menu();
+                    self.execute_menu_command(&ctx, MenuCommand::Quit);
                 }
             });
 
@@ -1441,7 +2552,7 @@ impl CutDubApp {
                     .clicked()
                 {
                     ui.close_menu();
-                    self.project.undo();
+                    self.execute_menu_command(&ctx, MenuCommand::Undo);
                 }
 
                 let redo_label = match self.project.redo_description() {
@@ -1453,7 +2564,7 @@ impl CutDubApp {
                     .clicked()
                 {
                     ui.close_menu();
-                    self.project.redo();
+                    self.execute_menu_command(&ctx, MenuCommand::Redo);
                 }
 
                 ui.separator();
@@ -1465,7 +2576,7 @@ impl CutDubApp {
                     .clicked()
                 {
                     ui.close_menu();
-                    self.project.set_mark_in();
+                    self.execute_menu_command(&ctx, MenuCommand::MarkIn);
                 }
                 if ui
                     .add_enabled(
@@ -1475,7 +2586,7 @@ impl CutDubApp {
                     .clicked()
                 {
                     ui.close_menu();
-                    self.project.set_mark_out();
+                    self.execute_menu_command(&ctx, MenuCommand::MarkOut);
                 }
                 if ui
                     .add_enabled(
@@ -1485,7 +2596,7 @@ impl CutDubApp {
                     .clicked()
                 {
                     ui.close_menu();
-                    self.project.clear_selection();
+                    self.execute_menu_command(&ctx, MenuCommand::ClearSelection);
                 }
 
                 ui.separator();
@@ -1497,25 +2608,19 @@ impl CutDubApp {
                     .clicked()
                 {
                     ui.close_menu();
-                    match self.project.split_at_current_frame() {
-                        Ok(()) => self.set_status(
-                            format!("Split segment at frame #{}", self.project.current_frame),
-                            false,
-                        ),
-                        Err(e) => self.set_status(format!("Split: {e}"), true),
-                    }
+                    self.execute_menu_command(&ctx, MenuCommand::SplitAtPlayhead);
                 }
+                let delete_label = if self.project.selection_range().is_some() {
+                    "Delete Selected Frames (Del / Backspace)"
+                } else {
+                    "Delete Current Frame (Del / Backspace)"
+                };
                 if ui
-                    .add_enabled(
-                        self.project.selection_range().is_some(),
-                        egui::Button::new("Delete Selected Frames (Del / Backspace)"),
-                    )
+                    .add_enabled(self.project.is_loaded(), egui::Button::new(delete_label))
                     .clicked()
                 {
                     ui.close_menu();
-                    if let Err(e) = self.project.delete_selection() {
-                        self.set_status(e.to_string(), true);
-                    }
+                    self.execute_menu_command(&ctx, MenuCommand::DeleteSelection);
                 }
                 if ui
                     .add_enabled(
@@ -1525,9 +2630,7 @@ impl CutDubApp {
                     .clicked()
                 {
                     ui.close_menu();
-                    if let Err(e) = self.project.trim_to_selection() {
-                        self.set_status(e.to_string(), true);
-                    }
+                    self.execute_menu_command(&ctx, MenuCommand::TrimToSelection);
                 }
                 if ui
                     .add_enabled(
@@ -1537,7 +2640,7 @@ impl CutDubApp {
                     .clicked()
                 {
                     ui.close_menu();
-                    self.project.reset_timeline();
+                    self.execute_menu_command(&ctx, MenuCommand::ResetTimeline);
                 }
             });
 
@@ -1600,8 +2703,14 @@ impl CutDubApp {
                 ui.separator();
                 if ui.button("Filters Pipeline... (Cmd/Ctrl+F)").clicked() {
                     ui.close_menu();
-                    self.show_right_sidebar = true;
-                    self.active_sidebar_tab = RightSidebarTab::Filters;
+                    self.execute_menu_command(&ctx, MenuCommand::ShowFilters);
+                }
+                if ui
+                    .button("Frame Rate, Slow Motion & AI Frame Gen... (Cmd/Ctrl+R)")
+                    .clicked()
+                {
+                    ui.close_menu();
+                    self.execute_menu_command(&ctx, MenuCommand::ShowFrameRateDialog);
                 }
                 if ui
                     .add_enabled(
@@ -1611,43 +2720,32 @@ impl CutDubApp {
                     .clicked()
                 {
                     ui.close_menu();
-                    self.trigger_snapshot_dialog();
+                    self.execute_menu_command(&ctx, MenuCommand::SaveSnapshot);
                 }
                 if ui.button("Encoding & Export Settings...").clicked() {
                     ui.close_menu();
-                    self.show_right_sidebar = true;
-                    self.active_sidebar_tab = RightSidebarTab::Export;
+                    self.execute_menu_command(&ctx, MenuCommand::ShowExportSettings);
                 }
             });
 
             // AUDIO MENU
             ui.menu_button("Audio", |ui| {
                 if ui.button("Set All Audio Streams to Direct Stream Copy").clicked() {
-                    for cfg in &mut self.project.audio_configs {
-                        cfg.mode = AudioExportMode::DirectStreamCopy;
-                    }
                     ui.close_menu();
+                    self.execute_menu_command(&ctx, MenuCommand::AudioAllCopy);
                 }
                 if ui.button("Set All Audio Streams to AAC Re-encode (192 kbps)").clicked() {
-                    for cfg in &mut self.project.audio_configs {
-                        cfg.mode = AudioExportMode::ReEncode {
-                            codec: "aac".into(),
-                            bitrate_kbps: 192,
-                        };
-                    }
                     ui.close_menu();
+                    self.execute_menu_command(&ctx, MenuCommand::AudioAllAac192);
                 }
                 if ui.button("Disable All Audio Streams").clicked() {
-                    for cfg in &mut self.project.audio_configs {
-                        cfg.mode = AudioExportMode::Disabled;
-                    }
                     ui.close_menu();
+                    self.execute_menu_command(&ctx, MenuCommand::AudioAllDisable);
                 }
                 ui.separator();
                 if ui.button("Audio Tracks & Sync Delay...").clicked() {
                     ui.close_menu();
-                    self.show_right_sidebar = true;
-                    self.active_sidebar_tab = RightSidebarTab::Streams;
+                    self.execute_menu_command(&ctx, MenuCommand::ShowAudioTracks);
                 }
             });
 
@@ -1655,23 +2753,15 @@ impl CutDubApp {
             ui.menu_button("Tools", |ui| {
                 if ui.button("Go to Frame / Timestamp... (Cmd/Ctrl+G)").clicked() {
                     ui.close_menu();
-                    self.goto_frame_input = self.project.current_frame.to_string();
-                    self.goto_time_input = self
-                        .project
-                        .resolve_frame(self.project.current_frame)
-                        .map(|r| r.virtual_pts.format_hms_millis())
-                        .unwrap_or_else(|| "00:00:00.000".into());
-                    self.show_goto_dialog = true;
+                    self.execute_menu_command(&ctx, MenuCommand::GotoFrame);
                 }
                 if ui.button("Batch Processing Queue...").clicked() {
                     ui.close_menu();
-                    self.show_right_sidebar = true;
-                    self.active_sidebar_tab = RightSidebarTab::Batch;
+                    self.execute_menu_command(&ctx, MenuCommand::ShowBatch);
                 }
                 if ui.button("Scene Change & Black-Frame Detector...").clicked() {
                     ui.close_menu();
-                    self.show_right_sidebar = true;
-                    self.active_sidebar_tab = RightSidebarTab::Edl;
+                    self.execute_menu_command(&ctx, MenuCommand::ShowSceneDetector);
                 }
                 ui.separator();
                 if ui
@@ -1682,66 +2772,16 @@ impl CutDubApp {
                     .clicked()
                 {
                     ui.close_menu();
-                    if let Some(script_path) = rfd::FileDialog::new()
-                        .set_file_name("workflow.cutdub-script.json")
-                        .add_filter("CutDub Automation Script", &["json"])
-                        .save_file()
-                    {
-                        let out_ext = self.export_settings.container.extension();
-                        let default_out = script_path.with_extension(out_ext);
-                        if let Some(script) = AutomationScript::from_current_session(
-                            "Exported Session Script",
-                            &self.project,
-                            &self.filters,
-                            &self.export_settings,
-                            default_out,
-                        ) {
-                            match script.save_to_file(&script_path) {
-                                Ok(()) => self.set_status(
-                                    format!("Saved automation script '{}'", script_path.display()),
-                                    false,
-                                ),
-                                Err(e) => {
-                                    self.set_status(format!("Failed to save script: {e}"), true)
-                                }
-                            }
-                        }
-                    }
+                    self.execute_menu_command(&ctx, MenuCommand::SaveAutomationScript);
                 }
                 if ui.button("Run Automation Script (.cutdub-script.json)...").clicked() {
                     ui.close_menu();
-                    if let Some(script_path) = rfd::FileDialog::new()
-                        .add_filter("CutDub Automation Script", &["json"])
-                        .pick_file()
-                    {
-                        if let Some(bins) = self.binaries.clone() {
-                            match AutomationScript::load_from_file(&script_path) {
-                                Ok(script) => match execute_automation_script(&bins, &script) {
-                                    Ok(dur) => self.set_status(
-                                        format!(
-                                            "Executed script '{}' -> '{}' ({})",
-                                            script.name,
-                                            script.output_path.display(),
-                                            dur
-                                        ),
-                                        false,
-                                    ),
-                                    Err(e) => self.set_status(
-                                        format!("Script execution error: {e}"),
-                                        true,
-                                    ),
-                                },
-                                Err(e) => {
-                                    self.set_status(format!("Invalid script file: {e}"), true)
-                                }
-                            }
-                        }
-                    }
+                    self.execute_menu_command(&ctx, MenuCommand::RunAutomationScript);
                 }
                 ui.separator();
                 if ui.button("FFmpeg Capabilities & Cache Telemetry...").clicked() {
                     ui.close_menu();
-                    self.show_ffmpeg_dialog = true;
+                    self.execute_menu_command(&ctx, MenuCommand::ShowFfmpegInfo);
                 }
                 if ui
                     .add_enabled(
@@ -1751,38 +2791,7 @@ impl CutDubApp {
                     .clicked()
                 {
                     ui.close_menu();
-                    if let (Some(bins), Some(src)) =
-                        (self.binaries.clone(), self.project.primary_source().cloned())
-                    {
-                        let (tx, rx) = mpsc::channel();
-                        self.timing_scan_rx = Some(rx);
-                        self.is_scanning_timing = true;
-                        let path = src.path.clone();
-                        let nominal_fps = src.timing.nominal_fps;
-                        let time_base = src.timing.time_base;
-                        let bins_t = bins.clone();
-                        let path_t = path.clone();
-                        thread::spawn(move || {
-                            if let Ok(map) =
-                                probe_packet_timing_map(&bins_t, &path_t, nominal_fps, time_base)
-                            {
-                                let _ = tx.send((0, map));
-                            }
-                        });
-                        if let Some(first_audio) = src.audio_streams.first() {
-                            let stream_idx = first_audio.stream_index;
-                            let (w_tx, w_rx) = mpsc::channel();
-                            self.waveform_rx = Some(w_rx);
-                            thread::spawn(move || {
-                                if let Ok(wf) =
-                                    extract_audio_waveform(&bins, &path, stream_idx, 512)
-                                {
-                                    let _ = w_tx.send((0, wf));
-                                }
-                            });
-                        }
-                        self.set_status("Started background packet & waveform scan...", false);
-                    }
+                    self.execute_menu_command(&ctx, MenuCommand::ScanPacketIndex);
                 }
             });
 
@@ -1790,11 +2799,11 @@ impl CutDubApp {
             ui.menu_button("Help", |ui| {
                 if ui.button("Keyboard Shortcuts Reference...").clicked() {
                     ui.close_menu();
-                    self.show_shortcuts_dialog = true;
+                    self.execute_menu_command(&ctx, MenuCommand::ShowShortcuts);
                 }
                 if ui.button("About CutDub...").clicked() {
                     ui.close_menu();
-                    self.show_about_dialog = true;
+                    self.execute_menu_command(&ctx, MenuCommand::ShowAbout);
                 }
             });
         });
@@ -1933,6 +2942,30 @@ impl CutDubApp {
                     ui.selectable_value(&mut self.preview_zoom, PreviewZoom::Scale(1.0), "100%");
                     ui.selectable_value(&mut self.preview_zoom, PreviewZoom::Scale(2.0), "200%");
                 });
+
+            if self.filters.has_any_ai_video_filter() {
+                ui.separator();
+                let mut changed = false;
+                egui::ComboBox::from_id_salt("ai_preview_mode_combo")
+                    .selected_text(format!("AI Preview: {}", self.settings.ai_preview_mode.short_label()))
+                    .show_ui(ui, |ui| {
+                        for m in AiPreviewMode::ALL {
+                            if ui
+                                .selectable_value(&mut self.settings.ai_preview_mode, m, m.label())
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+                if changed {
+                    self.ai_preview_applied_key = None;
+                    self.ai_preview_debounce = None;
+                    self.ai_preview_generation = self.ai_preview_generation.wrapping_add(1);
+                    self.ai_preview_in_flight = None;
+                    let _ = self.settings.save(&self.paths);
+                }
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.toggle_value(&mut self.show_right_sidebar, "Sidebar ◨");
@@ -2073,12 +3106,45 @@ impl CutDubApp {
                         &mut active_crop,
                         &mut active_delogo,
                     );
-                    let output_title = match self.export_settings.processing_mode {
-                        VideoProcessingMode::DirectStreamCopy => "OUTPUT (DIRECT STREAM COPY)",
-                        VideoProcessingMode::SmartCopy => "OUTPUT (SMART CUT / GOP HYBRID)",
-                        VideoProcessingMode::FullProcessing => "OUTPUT (FILTERED / RE-ENCODE)",
+                    let live_enc_tex = if self.settings.show_export_live_preview
+                        && self.export_job.is_some()
+                    {
+                        self.export_preview_texture.as_ref()
+                    } else {
+                        None
                     };
-                    let tex = if self.export_settings.processing_mode
+                    let output_title = if let Some(ts) = self
+                        .export_preview_time
+                        .filter(|_| live_enc_tex.is_some())
+                    {
+                        format!("OUTPUT (ENCODING LIVE · {ts})")
+                    } else if self.ai_preview_in_flight.is_some() {
+                        "OUTPUT (AI PREVIEWING...)".to_string()
+                    } else if let Some(badge) = &self.ai_preview_badge {
+                        format!("OUTPUT ({badge})")
+                    } else {
+                        match self.export_settings.processing_mode {
+                            VideoProcessingMode::DirectStreamCopy => {
+                                "OUTPUT (DIRECT STREAM COPY)".to_string()
+                            }
+                            VideoProcessingMode::SmartCopy => {
+                                "OUTPUT (SMART CUT / GOP HYBRID)".to_string()
+                            }
+                            VideoProcessingMode::FullProcessing => {
+                                "OUTPUT (FILTERED / RE-ENCODE)".to_string()
+                            }
+                        }
+                    };
+                    let badge_col = if live_enc_tex.is_some() {
+                        Color32::from_rgb(245, 185, 90)
+                    } else if self.ai_preview_in_flight.is_some() {
+                        Color32::from_rgb(110, 210, 255)
+                    } else {
+                        Color32::from_rgb(80, 200, 130)
+                    };
+                    let tex = if let Some(lt) = live_enc_tex {
+                        Some(lt)
+                    } else if self.export_settings.processing_mode
                         != VideoProcessingMode::FullProcessing
                         && self.filters.is_empty()
                     {
@@ -2090,12 +3156,12 @@ impl CutDubApp {
                     let mut no_delogo = None;
                     Self::draw_single_preview_pane(
                         &mut cols[1],
-                        output_title,
+                        &output_title,
                         tex,
                         (out_w, out_h),
                         resolved,
                         self.preview_zoom,
-                        Color32::from_rgb(80, 200, 130),
+                        badge_col,
                         &mut no_crop,
                         &mut no_delogo,
                     );
@@ -2117,14 +3183,47 @@ impl CutDubApp {
             PreviewLayoutMode::OutputOnly => {
                 let mut no_crop = None;
                 let mut no_delogo = None;
+                let live_enc_tex = if self.settings.show_export_live_preview
+                    && self.export_job.is_some()
+                {
+                    self.export_preview_texture.as_ref()
+                } else {
+                    None
+                };
+                let (title, tex, badge_col) = if let Some(lt) = live_enc_tex {
+                    let ts = self.export_preview_time.unwrap_or(TimestampUs::ZERO);
+                    (
+                        format!("OUTPUT (ENCODING LIVE · {ts})"),
+                        Some(lt),
+                        Color32::from_rgb(245, 185, 90),
+                    )
+                } else if self.ai_preview_in_flight.is_some() {
+                    (
+                        "OUTPUT (AI PREVIEWING...)".to_string(),
+                        self.output_texture.as_ref().or(self.source_texture.as_ref()),
+                        Color32::from_rgb(110, 210, 255),
+                    )
+                } else if let Some(badge) = &self.ai_preview_badge {
+                    (
+                        format!("OUTPUT ({badge})"),
+                        self.output_texture.as_ref().or(self.source_texture.as_ref()),
+                        Color32::from_rgb(80, 200, 130),
+                    )
+                } else {
+                    (
+                        "OUTPUT PREVIEW".to_string(),
+                        self.output_texture.as_ref().or(self.source_texture.as_ref()),
+                        Color32::from_rgb(80, 200, 130),
+                    )
+                };
                 Self::draw_single_preview_pane(
                     ui,
-                    "OUTPUT PREVIEW",
-                    self.output_texture.as_ref().or(self.source_texture.as_ref()),
+                    &title,
+                    tex,
                     (out_w, out_h),
                     resolved,
                     self.preview_zoom,
-                    Color32::from_rgb(80, 200, 130),
+                    badge_col,
                     &mut no_crop,
                     &mut no_delogo,
                 );
@@ -2179,9 +3278,13 @@ impl CutDubApp {
                     .iter_mut()
                     .find(|f| f.enabled && matches!(f.kind, FilterKind::Delogo { .. }))
                 {
-                    let keep_border = match inst.kind {
-                        FilterKind::Delogo { show_border, .. } => show_border,
-                        _ => false,
+                    let (keep_border, keep_ai) = match inst.kind {
+                        FilterKind::Delogo {
+                            show_border,
+                            use_ai_inpaint,
+                            ..
+                        } => (show_border, use_ai_inpaint),
+                        _ => (false, false),
                     };
                     inst.kind = FilterKind::Delogo {
                         x: nx,
@@ -2189,6 +3292,7 @@ impl CutDubApp {
                         width: nw,
                         height: nh,
                         show_border: keep_border,
+                        use_ai_inpaint: keep_ai,
                     };
                 }
             }
@@ -3163,14 +4267,22 @@ impl CutDubApp {
             }
 
             let has_sel = self.project.selection_range().is_some();
+            let del_btn_label = if has_sel {
+                "✂ Delete Sel"
+            } else {
+                "✂ Delete Frame"
+            };
+            let del_btn_tip = if has_sel {
+                "Delete selected range from timeline (Delete / Backspace)"
+            } else {
+                "Delete current frame at playhead from timeline (Delete / Backspace)"
+            };
             if ui
-                .add_enabled(has_sel, egui::Button::new("✂ Delete Sel"))
-                .on_hover_text("Delete selected range from timeline (Delete / Backspace)")
+                .add_enabled(self.project.is_loaded(), egui::Button::new(del_btn_label))
+                .on_hover_text(del_btn_tip)
                 .clicked()
             {
-                if let Err(e) = self.project.delete_selection() {
-                    self.set_status(e.to_string(), true);
-                }
+                self.delete_selection_or_current_frame();
             }
             if ui
                 .add_enabled(has_sel, egui::Button::new("Crop Trim to Sel"))
@@ -3655,7 +4767,7 @@ impl CutDubApp {
                     ui.close_menu();
                 }
                 if ui
-                    .button("Resize / Scale (Dimensions / % / Aspect Lock)")
+                    .button("Resize / Scale (Lanczos / AI Super Resolution)")
                     .clicked()
                 {
                     self.filters.add(FilterKind::new_resize(
@@ -3696,7 +4808,7 @@ impl CutDubApp {
                     ui.close_menu();
                 }
                 if ui
-                    .button("Colour & White Balance (Sat / Temp / RGB)")
+                    .button("Colour & White Balance (Sat / Temp / AI)")
                     .clicked()
                 {
                     self.filters.add(FilterKind::ColorAdjust {
@@ -3707,6 +4819,10 @@ impl CutDubApp {
                         r_offset: 0.0,
                         g_offset: 0.0,
                         b_offset: 0.0,
+                        ai_low_light: false,
+                        ai_low_light_strength: 1.0,
+                        ai_colorize: false,
+                        ai_colorize_strength: 1.0,
                     });
                     self.export_settings.processing_mode = VideoProcessingMode::FullProcessing;
                     ui.close_menu();
@@ -3720,7 +4836,7 @@ impl CutDubApp {
                     self.export_settings.processing_mode = VideoProcessingMode::FullProcessing;
                     ui.close_menu();
                 }
-                if ui.button("Sharpen (Unsharp Mask / CAS)").clicked() {
+                if ui.button("Sharpen (Unsharp / CAS / AI Deblur)").clicked() {
                     self.filters.add(FilterKind::Sharpen {
                         amount: 1.0,
                         mode: SharpenMode::UnsharpMask,
@@ -3730,13 +4846,14 @@ impl CutDubApp {
                     self.export_settings.processing_mode = VideoProcessingMode::FullProcessing;
                     ui.close_menu();
                 }
-                if ui.button("Denoise (3D Spatial + Temporal)").clicked() {
+                if ui.button("Denoise (hqdn3d / atadenoise / AI Neural)").clicked() {
                     self.filters.add(FilterKind::Denoise {
                         luma_spatial: 4.0,
                         chroma_spatial: 3.0,
                         luma_temporal: 6.0,
                         chroma_temporal: 4.5,
                         mode: DenoiseMode::Hqdn3d,
+                        ai_level: 1,
                     });
                     self.export_settings.processing_mode = VideoProcessingMode::FullProcessing;
                     ui.close_menu();
@@ -3894,6 +5011,7 @@ impl CutDubApp {
                         width: bw,
                         height: bh,
                         show_border: false,
+                        use_ai_inpaint: false,
                     });
                     self.export_settings.processing_mode = VideoProcessingMode::FullProcessing;
                     ui.close_menu();
@@ -3975,6 +5093,53 @@ impl CutDubApp {
         let cur_vf = self.project.current_frame;
         let max_vf = self.project.total_frames().saturating_sub(1);
         let sel_range = self.project.selection_range();
+        let has_realesrgan = self
+            .binaries
+            .as_ref()
+            .is_some_and(|b| b.realesrgan_path.is_some());
+        let esrgan_update_available = self
+            .tool_updates
+            .iter()
+            .any(|i| i.tool == ManagedTool::RealEsrgan && i.update_available);
+        let has_waifu2x = self
+            .binaries
+            .as_ref()
+            .is_some_and(|b| b.waifu2x_path.is_some());
+        let has_lama_model = self
+            .binaries
+            .as_ref()
+            .is_some_and(|b| b.lama_model_path.is_some());
+        let has_zero_dce_model = self
+            .binaries
+            .as_ref()
+            .is_some_and(|b| b.zero_dce_model_path.is_some());
+        let has_ddcolor_model = self
+            .binaries
+            .as_ref()
+            .is_some_and(|b| b.ddcolor_model_path.is_some());
+        let has_nafnet_model = self
+            .binaries
+            .as_ref()
+            .is_some_and(|b| b.nafnet_model_path.is_some());
+        let waifu2x_update_available = self
+            .tool_updates
+            .iter()
+            .any(|i| i.tool == ManagedTool::Waifu2x && i.update_available);
+        let dl_busy = self.tool_download.is_some();
+        let active_dl_status = self.tool_download_status.clone();
+        let ai_sr_preview_busy = self.ai_preview_in_flight.is_some();
+        let project_loaded = self.project.is_loaded();
+        let mut request_esrgan_dl = false;
+        let mut cancel_esrgan_dl = false;
+        let mut locate_esrgan = false;
+        let mut request_waifu2x_dl = false;
+        let mut cancel_waifu2x_dl = false;
+        let mut locate_waifu2x = false;
+        let mut request_onnx_dl: Option<ManagedTool> = None;
+        let mut cancel_onnx_dl = false;
+        let mut trigger_ai_sr_preview = false;
+        let mut trigger_ai_denoise_preview = false;
+        let mut trigger_onnx_preview = false;
 
         for (idx, instance) in self.filters.filters.iter_mut().enumerate() {
             let (in_w, in_h) = stage_dims.get(idx).copied().unwrap_or((src_w, src_h));
@@ -4247,8 +5412,17 @@ impl CutDubApp {
                                         .text("Scale"),
                                 );
                                 ui.horizontal_wrapped(|ui| {
-                                    for pct in [25.0f32, 50.0, 75.0, 100.0, 125.0, 150.0, 200.0] {
-                                        if ui.small_button(format!("{pct:.0}%")).clicked() {
+                                    for (lbl, pct) in [
+                                        ("25%", 25.0f32),
+                                        ("50%", 50.0),
+                                        ("75%", 75.0),
+                                        ("100%", 100.0),
+                                        ("150%", 150.0),
+                                        ("200% (2×)", 200.0),
+                                        ("300% (3×)", 300.0),
+                                        ("400% (4×)", 400.0),
+                                    ] {
+                                        if ui.small_button(lbl).clicked() {
                                             *scale_percent = pct;
                                         }
                                     }
@@ -4365,6 +5539,90 @@ impl CutDubApp {
                                     ui.selectable_value(algorithm, alg, alg.label());
                                 }
                             });
+
+                        if algorithm.is_ai_super_res() {
+                            let (eff_w, eff_h) = FilterKind::compute_resize_dimensions(
+                                in_w,
+                                in_h,
+                                *width,
+                                *height,
+                                *spec_mode,
+                                *scale_percent,
+                                *aspect_mode,
+                            );
+                            let native_scale =
+                                algorithm.realesrgan_native_scale(in_w, in_h, eff_w, eff_h);
+                            let model = algorithm
+                                .realesrgan_model_name()
+                                .unwrap_or("realesr-animevideov3");
+                            ui.label(
+                                RichText::new(format!(
+                                    "Real-ESRGAN {model} ({native_scale}× neural GPU upscale -> {eff_w}×{eff_h})"
+                                ))
+                                .small()
+                                .color(Color32::from_rgb(130, 210, 255)),
+                            );
+                            if has_realesrgan {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("[Real-ESRGAN Ready]")
+                                            .small()
+                                            .color(Color32::from_rgb(110, 225, 145)),
+                                    );
+                                    if esrgan_update_available
+                                        && ui
+                                            .add_enabled(
+                                                !dl_busy,
+                                                egui::Button::new("Update AI").small(),
+                                            )
+                                            .clicked()
+                                    {
+                                        request_esrgan_dl = true;
+                                    }
+                                });
+                                if project_loaded {
+                                    if ai_sr_preview_busy {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label(
+                                                RichText::new("Running AI Super Resolution preview…")
+                                                    .small(),
+                                            );
+                                        });
+                                    } else if ui
+                                        .button("Preview AI Upscale on Current Frame")
+                                        .clicked()
+                                    {
+                                        trigger_ai_sr_preview = true;
+                                    }
+                                }
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !dl_busy,
+                                            egui::Button::new(
+                                                "Download Real-ESRGAN AI (~50 MB)…",
+                                            )
+                                            .small(),
+                                        )
+                                        .clicked()
+                                    {
+                                        request_esrgan_dl = true;
+                                    }
+                                    if ui.small_button("Locate…").clicked() {
+                                        locate_esrgan = true;
+                                    }
+                                });
+                            }
+                            if render_tool_download_progress(
+                                ui,
+                                ManagedTool::RealEsrgan,
+                                active_dl_status.as_ref(),
+                            ) {
+                                cancel_esrgan_dl = true;
+                            }
+                        }
                     }
                     FilterKind::Rotate {
                         angle,
@@ -4422,13 +5680,17 @@ impl CutDubApp {
                         r_offset,
                         g_offset,
                         b_offset,
+                        ai_low_light,
+                        ai_low_light_strength,
+                        ai_colorize,
+                        ai_colorize_strength,
                     } => {
                         ui.add(egui::Slider::new(saturation, 0.0..=3.0).text("Saturation"));
                         ui.add(egui::Slider::new(gamma, 0.2..=3.0).text("Gamma"));
                         ui.add(egui::Slider::new(hue_degrees, -180.0..=180.0).text("Hue (°)"));
                         ui.add(
                             egui::Slider::new(temperature, -1.0..=1.0)
-                                .text("Temp (Cool ↔ Warm)"),
+                                .text("Temp (Cool <-> Warm)"),
                         );
                         ui.collapsing("RGB Channel Balance", |ui| {
                             ui.add(egui::Slider::new(r_offset, -0.5..=0.5).text("Red Offset"));
@@ -4443,6 +5705,91 @@ impl CutDubApp {
                             *r_offset = 0.0;
                             *g_offset = 0.0;
                             *b_offset = 0.0;
+                        }
+                        ui.separator();
+                        ui.label(
+                            RichText::new("AI Color Enhancement (ONNX In-Process)")
+                                .small()
+                                .strong(),
+                        );
+                        ui.checkbox(ai_low_light, "AI Low-Light Recovery (Zero-DCE++)");
+                        if *ai_low_light {
+                            ui.add(
+                                egui::Slider::new(ai_low_light_strength, 0.0..=1.0)
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                    .text("Low-Light Strength"),
+                            );
+                            if has_zero_dce_model {
+                                ui.label(
+                                    RichText::new("[Zero-DCE++ Ready]")
+                                        .small()
+                                        .color(Color32::from_rgb(110, 225, 145)),
+                                );
+                            } else {
+                                if ui
+                                    .add_enabled(
+                                        !dl_busy,
+                                        egui::Button::new("Download Zero-DCE++ (~52 KB)").small(),
+                                    )
+                                    .clicked()
+                                {
+                                    request_onnx_dl = Some(ManagedTool::ZeroDceLowLight);
+                                }
+                                if render_tool_download_progress(
+                                    ui,
+                                    ManagedTool::ZeroDceLowLight,
+                                    active_dl_status.as_ref(),
+                                ) {
+                                    cancel_onnx_dl = true;
+                                }
+                            }
+                        }
+                        ui.checkbox(ai_colorize, "AI B&W Colorization (DDColor)");
+                        if *ai_colorize {
+                            ui.add(
+                                egui::Slider::new(ai_colorize_strength, 0.0..=1.0)
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                    .text("Colorization Strength"),
+                            );
+                            if has_ddcolor_model {
+                                ui.label(
+                                    RichText::new("[DDColor Ready]")
+                                        .small()
+                                        .color(Color32::from_rgb(110, 225, 145)),
+                                );
+                            } else {
+                                if ui
+                                    .add_enabled(
+                                        !dl_busy,
+                                        egui::Button::new("Download DDColor (~129 MB)").small(),
+                                    )
+                                    .clicked()
+                                {
+                                    request_onnx_dl = Some(ManagedTool::DdColor);
+                                }
+                                if render_tool_download_progress(
+                                    ui,
+                                    ManagedTool::DdColor,
+                                    active_dl_status.as_ref(),
+                                ) {
+                                    cancel_onnx_dl = true;
+                                }
+                            }
+                        }
+                        let ready_any = (*ai_low_light && has_zero_dce_model)
+                            || (*ai_colorize && has_ddcolor_model);
+                        if ready_any && project_loaded {
+                            if ai_sr_preview_busy {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(RichText::new("Running AI preview...").small());
+                                });
+                            } else if ui
+                                .small_button("Preview AI Color on Current Frame")
+                                .clicked()
+                            {
+                                trigger_onnx_preview = true;
+                            }
                         }
                     }
                     FilterKind::Deinterlace {
@@ -4492,7 +5839,7 @@ impl CutDubApp {
                         radius,
                         chroma_amount,
                     } => {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.selectable_value(
                                 mode,
                                 SharpenMode::UnsharpMask,
@@ -4503,19 +5850,84 @@ impl CutDubApp {
                                 SharpenMode::ContrastAdaptive,
                                 "CAS (Adaptive)",
                             );
+                            if ui
+                                .selectable_value(
+                                    mode,
+                                    SharpenMode::AiDeblur,
+                                    "AI Deblur (NAFNet)",
+                                )
+                                .clicked()
+                            {
+                                *amount = (*amount).clamp(0.0, 1.0);
+                            }
                         });
-                        ui.add(egui::Slider::new(amount, 0.0..=3.0).text("Luma Strength"));
-                        if *mode == SharpenMode::UnsharpMask {
+                        if *mode == SharpenMode::AiDeblur {
+                            *amount = (*amount).clamp(0.0, 1.0);
                             ui.add(
-                                egui::Slider::new(chroma_amount, -0.5..=1.5)
-                                    .text("Chroma Strength"),
+                                egui::Slider::new(amount, 0.0..=1.0)
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                    .text("Deblur Strength"),
                             );
-                            ui.horizontal(|ui| {
-                                ui.label("Kernel Radius:");
-                                for r in [3u32, 5, 7] {
-                                    ui.selectable_value(radius, r, format!("{r}×{r}"));
+                            ui.label(
+                                RichText::new(
+                                    "Restores motion-blurred & soft frames using NAFNet (512x512 tiled ONNX).",
+                                )
+                                .small()
+                                .color(Color32::from_rgb(130, 210, 255)),
+                            );
+                            if has_nafnet_model {
+                                ui.label(
+                                    RichText::new("[NAFNet AI Ready]")
+                                        .small()
+                                        .color(Color32::from_rgb(110, 225, 145)),
+                                );
+                                if project_loaded {
+                                    if ai_sr_preview_busy {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label(
+                                                RichText::new("Running AI preview...").small(),
+                                            );
+                                        });
+                                    } else if ui
+                                        .small_button("Preview AI Deblur on Current Frame")
+                                        .clicked()
+                                    {
+                                        trigger_onnx_preview = true;
+                                    }
                                 }
-                            });
+                            } else {
+                                if ui
+                                    .add_enabled(
+                                        !dl_busy,
+                                        egui::Button::new("Download NAFNet AI (~88 MB)").small(),
+                                    )
+                                    .clicked()
+                                {
+                                    request_onnx_dl = Some(ManagedTool::NafnetDeblur);
+                                }
+                                if render_tool_download_progress(
+                                    ui,
+                                    ManagedTool::NafnetDeblur,
+                                    active_dl_status.as_ref(),
+                                ) {
+                                    cancel_onnx_dl = true;
+                                }
+                            }
+                        } else {
+                            ui.add(egui::Slider::new(amount, 0.0..=3.0).text("Luma Strength"));
+                            if *mode == SharpenMode::UnsharpMask {
+                                ui.add(
+                                    egui::Slider::new(chroma_amount, -0.5..=1.5)
+                                        .text("Chroma Strength"),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.label("Kernel Radius:");
+                                    for r in [3u32, 5, 7] {
+                                        ui.selectable_value(radius, r, format!("{r}×{r}"));
+                                    }
+                                });
+                            }
                         }
                     }
                     FilterKind::Denoise {
@@ -4524,20 +5936,14 @@ impl CutDubApp {
                         luma_temporal,
                         chroma_temporal,
                         mode,
+                        ai_level,
                     } => {
                         egui::ComboBox::from_id_salt(format!("denoise_mode_{}", instance.id))
                             .selected_text(mode.label())
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    mode,
-                                    DenoiseMode::Hqdn3d,
-                                    DenoiseMode::Hqdn3d.label(),
-                                );
-                                ui.selectable_value(
-                                    mode,
-                                    DenoiseMode::AtaDenoise,
-                                    DenoiseMode::AtaDenoise.label(),
-                                );
+                                for m in DenoiseMode::ALL {
+                                    ui.selectable_value(mode, m, m.label());
+                                }
                             });
                         if *mode == DenoiseMode::Hqdn3d {
                             ui.add(
@@ -4576,6 +5982,85 @@ impl CutDubApp {
                                     *chroma_temporal = 9.0;
                                 }
                             });
+                        } else if mode.is_ai_denoise() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Strength:").size(11.0).strong());
+                                for (lvl, lbl) in [
+                                    (0u8, "0: Light"),
+                                    (1, "1: Medium"),
+                                    (2, "2: Strong"),
+                                    (3, "3: Heavy"),
+                                ] {
+                                    ui.selectable_value(ai_level, lvl, lbl);
+                                }
+                            });
+                            let model = mode.waifu2x_model_dir_name().unwrap_or("models-cunet");
+                            let scale = mode.waifu2x_scale();
+                            ui.label(
+                                RichText::new(format!(
+                                    "Waifu2x {model} ({scale}× GPU denoise, level {})",
+                                    (*ai_level).min(3)
+                                ))
+                                .small()
+                                .color(Color32::from_rgb(130, 210, 255)),
+                            );
+                            if has_waifu2x {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("[Waifu2x AI Ready]")
+                                            .small()
+                                            .color(Color32::from_rgb(110, 225, 145)),
+                                    );
+                                    if waifu2x_update_available
+                                        && ui
+                                            .add_enabled(
+                                                !dl_busy,
+                                                egui::Button::new("Update AI").small(),
+                                            )
+                                            .clicked()
+                                    {
+                                        request_waifu2x_dl = true;
+                                    }
+                                });
+                                if project_loaded {
+                                    if ai_sr_preview_busy {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label(
+                                                RichText::new("Running AI filter preview…").small(),
+                                            );
+                                        });
+                                    } else if ui
+                                        .button("Preview AI Denoise on Current Frame")
+                                        .clicked()
+                                    {
+                                        trigger_ai_denoise_preview = true;
+                                    }
+                                }
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !dl_busy,
+                                            egui::Button::new("Download Waifu2x AI (~40 MB)…")
+                                                .small(),
+                                        )
+                                        .clicked()
+                                    {
+                                        request_waifu2x_dl = true;
+                                    }
+                                    if ui.small_button("Locate…").clicked() {
+                                        locate_waifu2x = true;
+                                    }
+                                });
+                            }
+                            if render_tool_download_progress(
+                                ui,
+                                ManagedTool::Waifu2x,
+                                active_dl_status.as_ref(),
+                            ) {
+                                cancel_waifu2x_dl = true;
+                            }
                         }
                     }
                     FilterKind::Vignette {
@@ -4664,13 +6149,13 @@ impl CutDubApp {
                         });
                         ui.checkbox(luma_only, "Operate on Luma (Y') Only (Preserve Chroma)");
                         ui.horizontal_wrapped(|ui| {
-                            if ui.small_button("TV→PC (16..235 → 0..255)").clicked() {
+                            if ui.small_button("TV->PC (16..235 -> 0..255)").clicked() {
                                 *input_black = 16;
                                 *input_white = 235;
                                 *output_black = 0;
                                 *output_white = 255;
                             }
-                            if ui.small_button("PC→TV (0..255 → 16..235)").clicked() {
+                            if ui.small_button("PC->TV (0..255 -> 16..235)").clicked() {
                                 *input_black = 0;
                                 *input_white = 255;
                                 *output_black = 16;
@@ -4736,7 +6221,7 @@ impl CutDubApp {
                         let nh = ((in_h / 2).max(2)) & !1;
                         ui.label(
                             RichText::new(format!(
-                                "Downsamples {in_w}×{in_h} → {nw}×{nh} (Exact 2:1 half-size)"
+                                "Downsamples {in_w}×{in_h} -> {nw}×{nh} (Exact 2:1 half-size)"
                             ))
                             .monospace()
                             .size(11.0),
@@ -4836,6 +6321,7 @@ impl CutDubApp {
                         width,
                         height,
                         show_border,
+                        use_ai_inpaint,
                     } => {
                         ui.label(
                             RichText::new("Drag the cyan box directly on the Source Preview (edges resize, center moves).")
@@ -4852,7 +6338,63 @@ impl CutDubApp {
                             ui.label("H:");
                             ui.add(egui::DragValue::new(height).range(4..=src_h.max(4)));
                         });
-                        ui.checkbox(show_border, "Show diagnostic green border during FFmpeg export");
+                        ui.checkbox(
+                            use_ai_inpaint,
+                            "AI Inpainting (LaMa Neural - reconstructs background)",
+                        );
+                        if *use_ai_inpaint {
+                            ui.label(
+                                RichText::new(
+                                    "Uses smart context-cropped 512x512 LaMa ONNX pass; pixels outside the box stay full-resolution.",
+                                )
+                                .small()
+                                .color(Color32::from_rgb(130, 210, 255)),
+                            );
+                            if has_lama_model {
+                                ui.label(
+                                    RichText::new("[LaMa AI Ready]")
+                                        .small()
+                                        .color(Color32::from_rgb(110, 225, 145)),
+                                );
+                                if project_loaded {
+                                    if ai_sr_preview_busy {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label(
+                                                RichText::new("Running AI preview...").small(),
+                                            );
+                                        });
+                                    } else if ui
+                                        .small_button("Preview AI Inpaint on Current Frame")
+                                        .clicked()
+                                    {
+                                        trigger_onnx_preview = true;
+                                    }
+                                }
+                            } else {
+                                if ui
+                                    .add_enabled(
+                                        !dl_busy,
+                                        egui::Button::new("Download LaMa AI (~198 MB)").small(),
+                                    )
+                                    .clicked()
+                                {
+                                    request_onnx_dl = Some(ManagedTool::LamaInpaint);
+                                }
+                                if render_tool_download_progress(
+                                    ui,
+                                    ManagedTool::LamaInpaint,
+                                    active_dl_status.as_ref(),
+                                ) {
+                                    cancel_onnx_dl = true;
+                                }
+                            }
+                        } else {
+                            ui.checkbox(
+                                show_border,
+                                "Show diagnostic green border during FFmpeg export",
+                            );
+                        }
                     }
                     FilterKind::LogoOverlay {
                         image_path,
@@ -4973,6 +6515,83 @@ impl CutDubApp {
         if let Some(i) = action_remove {
             self.filters.remove(i);
         }
+        if cancel_esrgan_dl {
+            if let Some(h) = &self.tool_download {
+                h.cancel();
+            }
+        }
+        if request_esrgan_dl {
+            self.start_managed_tool_download(ManagedTool::RealEsrgan);
+            ui.ctx().request_repaint();
+        }
+        if cancel_waifu2x_dl {
+            if let Some(h) = &self.tool_download {
+                h.cancel();
+            }
+        }
+        if request_waifu2x_dl {
+            self.start_managed_tool_download(ManagedTool::Waifu2x);
+            ui.ctx().request_repaint();
+        }
+        if locate_waifu2x {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Locate waifu2x-ncnn-vulkan executable")
+                .pick_file()
+            {
+                self.settings.custom_waifu2x_path = Some(path.clone());
+                let _ = self.settings.save(&self.paths);
+                self.reload_toolchain();
+                if self
+                    .binaries
+                    .as_ref()
+                    .is_some_and(|b| b.waifu2x_path.is_some())
+                {
+                    self.set_status(
+                        format!("Enabled Waifu2x AI Neural Denoising ({})", path.display()),
+                        false,
+                    );
+                } else {
+                    self.set_status(
+                        format!(
+                            "Selected binary '{}' did not respond as waifu2x-ncnn-vulkan",
+                            path.display()
+                        ),
+                        true,
+                    );
+                }
+            }
+        }
+        if locate_esrgan {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Locate realesrgan-ncnn-vulkan executable")
+                .pick_file()
+            {
+                self.settings.custom_realesrgan_path = Some(path.clone());
+                let _ = self.settings.save(&self.paths);
+                self.reload_toolchain();
+                if self
+                    .binaries
+                    .as_ref()
+                    .is_some_and(|b| b.realesrgan_path.is_some())
+                {
+                    self.set_status(
+                        format!(
+                            "Enabled Real-ESRGAN AI Super Resolution ({})",
+                            path.display()
+                        ),
+                        false,
+                    );
+                } else {
+                    self.set_status(
+                        format!(
+                            "Selected binary '{}' did not respond as realesrgan-ncnn-vulkan",
+                            path.display()
+                        ),
+                        true,
+                    );
+                }
+            }
+        }
 
         let (vf_str, out_w, out_h) = self.filters.to_ffmpeg_filtergraph(src_w, src_h);
         ui.add_space(8.0);
@@ -4985,7 +6604,13 @@ impl CutDubApp {
                     .button("🔍 Render Exact FFmpeg -vf Frame to Output Preview")
                     .clicked()
             {
-                if let (Some(bins), Some(resolved)) = (
+                if self.filters.has_ai_super_res() && has_realesrgan {
+                    trigger_ai_sr_preview = true;
+                } else if self.filters.has_ai_denoise() && has_waifu2x {
+                    trigger_ai_denoise_preview = true;
+                } else if self.filters.has_onnx_ai_filters() {
+                    trigger_onnx_preview = true;
+                } else if let (Some(bins), Some(resolved)) = (
                     self.binaries.clone(),
                     self.project.resolve_frame(self.project.current_frame),
                 ) {
@@ -5023,6 +6648,42 @@ impl CutDubApp {
                         }
                     }
                 }
+            }
+        }
+        if cancel_onnx_dl {
+            if let Some(h) = &self.tool_download {
+                h.cancel();
+            }
+            ui.ctx().request_repaint();
+        }
+        if let Some(tool) = request_onnx_dl {
+            self.start_managed_tool_download(tool);
+            ui.ctx().request_repaint();
+        }
+
+        if trigger_ai_sr_preview || trigger_ai_denoise_preview || trigger_onnx_preview {
+            if let Some(resolved) = self.project.resolve_frame(self.project.current_frame) {
+                let eff_mode = if self.settings.ai_preview_mode == AiPreviewMode::AutoFast {
+                    AiPreviewMode::AutoFast
+                } else {
+                    AiPreviewMode::AutoFull
+                };
+                let label = if trigger_ai_sr_preview {
+                    "AI Super Resolution"
+                } else if trigger_ai_denoise_preview {
+                    "AI Neural Denoise"
+                } else {
+                    "ONNX AI Filter"
+                };
+                self.dispatch_ai_preview_request(
+                    resolved.source_id,
+                    resolved.source_frame,
+                    resolved.virtual_frame,
+                    eff_mode,
+                    label,
+                );
+                self.set_status(format!("Running {label} preview..."), false);
+                ui.ctx().request_repaint();
             }
         }
 
@@ -5274,6 +6935,15 @@ impl CutDubApp {
             VideoProcessingMode::FullProcessing,
             "Full Processing Mode (Frame-Exact + Filters + Re-encode)",
         );
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Frame Rate:").strong());
+            ui.label(self.export_settings.frame_rate.summary_label());
+            if ui.button("Frame Rate / Slow-Mo / AI…").clicked() {
+                self.open_frame_rate_dialog();
+            }
+        });
 
         ui.add_space(6.0);
         ui.label(RichText::new("Target Container:").strong());
@@ -5627,6 +7297,22 @@ impl CutDubApp {
         self.render_audio_encoding_section(ui, "export_tab");
 
         ui.add_space(12.0);
+        if ui
+            .checkbox(
+                &mut self.settings.show_export_live_preview,
+                "Show live encoding preview in Output pane (~2 fps)",
+            )
+            .changed()
+        {
+            let _ = self.settings.save(&self.paths);
+            if let Some(job) = &self.export_job {
+                job.set_preview_enabled(self.settings.show_export_live_preview);
+            }
+            if !self.settings.show_export_live_preview {
+                self.export_preview_texture = None;
+                self.export_preview_time = None;
+            }
+        }
         if let Some(prog) = &self.export_progress {
             ui.group(|ui| {
                 ui.label(RichText::new("Exporting Video...").strong());
@@ -6043,6 +7729,25 @@ impl CutDubApp {
                     &mut self.export_settings.audio_denoise_afftdn,
                     "FFT Audio Denoise (afftdn hiss/hum reduction)",
                 );
+                ui.checkbox(
+                    &mut self.export_settings.audio_ai_voice_isolate,
+                    "AI Voice Isolation (RNNoise - Built-in Neural)",
+                );
+                if self.export_settings.audio_ai_voice_isolate {
+                    ui.add(
+                        egui::Slider::new(
+                            &mut self.export_settings.audio_ai_voice_mix,
+                            0.0..=1.0,
+                        )
+                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                        .text("Isolation Strength"),
+                    );
+                    ui.label(
+                        RichText::new("Built-in 48 kHz pure-Rust RNNoise; no download required.")
+                            .small()
+                            .color(Color32::from_rgb(130, 210, 255)),
+                    );
+                }
                 ui.checkbox(
                     &mut self.export_settings.audio_compressor,
                     "Dynamics Compressor (even out speech & peaks)",
@@ -6630,7 +8335,7 @@ impl CutDubApp {
             }
             if !self.scene_markers.is_empty()
                 && ui
-                    .button("🎬 Convert Detected Scene Cuts → Markers")
+                    .button("Convert Detected Scene Cuts -> Markers")
                     .clicked()
             {
                 for (i, sm) in self.scene_markers.iter().enumerate() {
@@ -7048,192 +8753,1365 @@ impl CutDubApp {
     }
 
     fn render_dialogs(&mut self, ctx: &Context) {
-        // 1. Go to Frame / Timestamp modal
+        // 1. Go to Frame / Timestamp
         if self.show_goto_dialog {
             let mut open = self.show_goto_dialog;
-            egui::Window::new("Go to Frame / Timestamp")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Frame Number:");
-                        ui.text_edit_singleline(&mut self.goto_frame_input);
-                        if ui.button("Jump to Frame").clicked() {
-                            if let Ok(f) = self.goto_frame_input.trim().parse::<u64>() {
-                                self.playback.pause();
-                                self.project.current_frame =
-                                    f.min(self.project.total_frames().saturating_sub(1));
-                                self.show_goto_dialog = false;
-                            }
-                        }
-                    });
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label("Timestamp (HH:MM:SS.mmm):");
-                        ui.text_edit_singleline(&mut self.goto_time_input);
-                        if ui.button("Jump to Time").clicked() {
-                            if let Some(ts) = TimestampUs::parse_str(&self.goto_time_input) {
-                                self.playback.pause();
-                                self.project.current_frame =
-                                    self.project.virtual_timestamp_to_frame(ts);
-                                self.show_goto_dialog = false;
-                            }
-                        }
-                    });
+            let mut jump_frame = false;
+            let mut jump_time = false;
+            let mut render_goto_body = |ui: &mut Ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Frame Number:");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.goto_frame_input).desired_width(140.0),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if ui.button("Jump to Frame").clicked() || enter {
+                        jump_frame = true;
+                    }
                 });
-            if !open {
-                self.show_goto_dialog = false;
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Timestamp (HH:MM:SS.mmm):");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.goto_time_input).desired_width(140.0),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if ui.button("Jump to Time").clicked() || enter {
+                        jump_time = true;
+                    }
+                });
+            };
+
+            let vp_id = egui::ViewportId::from_hash_of("cutdub_dialog_goto");
+            let builder = egui::ViewportBuilder::default()
+                .with_title("Go to Frame / Timestamp")
+                .with_inner_size([460.0, 128.0])
+                .with_min_inner_size([360.0, 112.0])
+                .with_resizable(true);
+            ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
+                if class == egui::ViewportClass::Embedded {
+                    egui::Window::new("Go to Frame / Timestamp")
+                        .open(&mut open)
+                        .collapsible(false)
+                        .resizable(true)
+                        .default_width(440.0)
+                        .show(vp_ctx, |ui| render_goto_body(ui));
+                } else {
+                    if vp_ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape))
+                    {
+                        open = false;
+                    }
+                    egui::CentralPanel::default().show(vp_ctx, |ui| {
+                        render_goto_body(ui);
+                    });
+                }
+            });
+
+            if jump_frame {
+                if let Ok(f) = self.goto_frame_input.trim().parse::<u64>() {
+                    self.playback.pause();
+                    self.project.current_frame =
+                        f.min(self.project.total_frames().saturating_sub(1));
+                    open = false;
+                    ctx.request_repaint();
+                }
             }
+            if jump_time {
+                if let Some(ts) = TimestampUs::parse_str(&self.goto_time_input) {
+                    self.playback.pause();
+                    self.project.current_frame = self.project.virtual_timestamp_to_frame(ts);
+                    open = false;
+                    ctx.request_repaint();
+                }
+            }
+            self.show_goto_dialog = open;
         }
 
         // 2. Keyboard Shortcuts Dialog
         if self.show_shortcuts_dialog {
             let mut open = self.show_shortcuts_dialog;
-            egui::Window::new("Keyboard Shortcuts Reference")
-                .open(&mut open)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    egui::Grid::new("shortcuts_grid")
-                        .num_columns(2)
-                        .spacing([24.0, 6.0])
-                        .striped(true)
-                        .show(ui, |ui| {
-                            let pairs = [
-                                ("Space", "Play / Pause"),
-                                ("J / K / L", "Shuttle: Slow down (J), Pause/1x (K), Speed up 0.25x..4x (L)"),
-                                ("Left / Right Arrow", "Step backward / forward 1 frame"),
-                                ("Shift + Left / Right (or PgUp/PgDn)", "Jump to previous / next keyframe"),
-                                ("Alt + Left / Right", "Step backward / forward 10 frames"),
-                                ("Home / End", "Jump to beginning / end of timeline"),
-                                ("[ or I", "Set selection start (Mark In)"),
-                                ("] or O", "Set selection end (Mark Out)"),
-                                ("Delete / Backspace", "Delete selected frames from timeline"),
-                                ("Cmd/Ctrl + T", "Trim timeline to selection"),
-                                ("Cmd/Ctrl + Z", "Undo last edit operation"),
-                                ("Cmd/Ctrl + Y (or Cmd+Shift+Z)", "Redo edit operation"),
-                                ("Cmd/Ctrl + O", "Open video file"),
-                                ("Cmd/Ctrl + E", "Export video"),
-                                ("Cmd/Ctrl + Shift + S", "Save full-resolution frame snapshot (PNG/JPG)"),
-                                ("Cmd/Ctrl + G", "Go to exact frame or timestamp"),
-                                ("Cmd/Ctrl + F", "Open Video Filters panel"),
-                            ];
-                            for (k, desc) in pairs {
-                                ui.label(RichText::new(k).monospace().strong());
-                                ui.label(desc);
-                                ui.end_row();
-                            }
-                        });
-                });
+            let render_shortcuts_body = |ui: &mut Ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Grid::new("shortcuts_grid")
+                            .num_columns(2)
+                            .spacing([24.0, 6.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                let pairs = [
+                                    ("Space", "Play / Pause"),
+                                    (
+                                        "J / K / L",
+                                        "Shuttle: Slow down (J), Pause/1x (K), Speed up 0.25x..4x (L)",
+                                    ),
+                                    ("Left / Right Arrow", "Step backward / forward 1 frame"),
+                                    (
+                                        "Shift + Left / Right (or PgUp/PgDn)",
+                                        "Jump to previous / next keyframe",
+                                    ),
+                                    ("Alt + Left / Right", "Step backward / forward 10 frames"),
+                                    ("Home / End", "Jump to beginning / end of timeline"),
+                                    ("[ or I", "Set selection start (Mark In)"),
+                                    ("] or O", "Set selection end (Mark Out)"),
+                                    (
+                                        "Delete / Backspace",
+                                        "Delete selected frames, or current frame if none selected",
+                                    ),
+                                    ("Cmd/Ctrl + T", "Trim timeline to selection"),
+                                    ("Cmd/Ctrl + Z", "Undo last edit operation"),
+                                    ("Cmd/Ctrl + Y (or Cmd+Shift+Z)", "Redo edit operation"),
+                                    ("Cmd/Ctrl + O", "Open video file"),
+                                    ("Cmd/Ctrl + E", "Export video"),
+                                    (
+                                        "Cmd/Ctrl + Shift + S",
+                                        "Save full-resolution frame snapshot (PNG/JPG)",
+                                    ),
+                                    ("Cmd/Ctrl + G", "Go to exact frame or timestamp"),
+                                    ("Cmd/Ctrl + F", "Open Video Filters panel"),
+                                    (
+                                        "Cmd/Ctrl + R",
+                                        "Open Frame Rate, Slow Motion & AI Frame Gen dialog",
+                                    ),
+                                ];
+                                for (k, desc) in pairs {
+                                    ui.label(RichText::new(k).monospace().strong());
+                                    ui.label(desc);
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            };
+
+            let vp_id = egui::ViewportId::from_hash_of("cutdub_dialog_shortcuts");
+            let builder = egui::ViewportBuilder::default()
+                .with_title("Keyboard Shortcuts Reference")
+                .with_inner_size([620.0, 480.0])
+                .with_min_inner_size([440.0, 280.0])
+                .with_resizable(true);
+            ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
+                if class == egui::ViewportClass::Embedded {
+                    egui::Window::new("Keyboard Shortcuts Reference")
+                        .open(&mut open)
+                        .resizable(true)
+                        .default_width(600.0)
+                        .default_height(460.0)
+                        .show(vp_ctx, |ui| render_shortcuts_body(ui));
+                } else {
+                    if vp_ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape))
+                    {
+                        open = false;
+                    }
+                    egui::CentralPanel::default().show(vp_ctx, |ui| {
+                        render_shortcuts_body(ui);
+                    });
+                }
+            });
             self.show_shortcuts_dialog = open;
         }
 
         // 3. FFmpeg Capabilities & Paths Dialog
         if self.show_ffmpeg_dialog {
             let mut open = self.show_ffmpeg_dialog;
-            egui::Window::new("FFmpeg Toolchain & Capabilities")
-                .open(&mut open)
-                .default_width(520.0)
-                .show(ctx, |ui| {
-                    if let Some(bins) = &self.binaries {
-                        ui.label(RichText::new("Discovered Binaries:").strong());
-                        ui.monospace(format!("ffmpeg:   {}", bins.ffmpeg_path.display()));
-                        ui.monospace(format!("version:  {}", bins.ffmpeg_version));
-                        ui.monospace(format!("ffprobe:  {}", bins.ffprobe_path.display()));
-                        if let Some(vvenc_path) = &bins.vvencapp_path {
-                            ui.monospace(format!("vvencapp: {}", vvenc_path.display()));
-                            if let Some(vvenc_ver) = &bins.vvencapp_version {
-                                ui.monospace(format!("vvc ver:  {vvenc_ver}"));
+            let mut request_download: Option<ManagedTool> = None;
+            let mut cancel_download = false;
+            let mut check_updates_now = false;
+            let active_dl_status = self.tool_download_status.clone();
+            let dl_busy = self.tool_download.is_some();
+            let checking_updates = self.tool_update_check.is_some();
+            let updates_snapshot = self.tool_updates.clone();
+            let update_err = self.last_update_check_error.clone();
+
+            let mut render_ffmpeg_body = |ui: &mut Ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Some(bins) = &self.binaries {
+                            ui.label(RichText::new("Discovered Binaries:").strong());
+                            ui.monospace(format!("ffmpeg:     {}", bins.ffmpeg_path.display()));
+                            ui.monospace(format!("version:    {}", bins.ffmpeg_version));
+                            ui.monospace(format!("ffprobe:    {}", bins.ffprobe_path.display()));
+                            if let Some(vvenc_path) = &bins.vvencapp_path {
+                                ui.monospace(format!("vvencapp:   {}", vvenc_path.display()));
+                                if let Some(vvenc_ver) = &bins.vvencapp_version {
+                                    ui.monospace(format!("vvc ver:    {vvenc_ver}"));
+                                }
                             }
-                        }
-                        ui.separator();
-                        ui.label(
-                            RichText::new(format!(
-                                "Hardware Accelerators: {}",
-                                self.capabilities.hwaccels.join(", ")
-                            ))
-                            .strong(),
-                        );
-                        ui.label(format!(
-                            "Detected {} video encoders and {} audio encoders.",
-                            self.capabilities.video_encoders.len(),
-                            self.capabilities.audio_encoders.len()
-                        ));
-                        ui.separator();
-                        ui.label(RichText::new("Preview Frame Cache & Decoding Telemetry:").strong());
-                        if let Some(sample) = &self.preview_latency {
-                            ui.monospace(format!("Preview ready: {:.1} ms | wait {:.1} | filters {:.1} | scope {:.1} | texture prep {:.1}",
-                                sample.total_ms, sample.wait_ms, sample.filters_ms,
-                                sample.histogram_ms, sample.texture_ms));
-                            ui.label("CPU timings include polling and preparation; GPU upload/presentation is not measured.");
-                        }
-                        if let Some(engine) = &self.preview_engine {
-                            let c = &engine.cache;
-                            ui.monospace(format!(
-                                "Cached frames: {} / {}  ({:.1} MB)",
-                                c.len(),
-                                c.capacity(),
-                                c.memory_bytes() as f64 / (1024.0 * 1024.0)
+                            if let Some(rife_path) = &bins.rife_path {
+                                ui.monospace(format!("rife gpu:   {}", rife_path.display()));
+                                if let Some(rife_ver) = &bins.rife_version {
+                                    ui.monospace(format!("rife ver:   {rife_ver}"));
+                                }
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.monospace("rife gpu:   Not installed (optional AI framegen)");
+                                    if ui
+                                        .add_enabled(
+                                            !dl_busy,
+                                            egui::Button::new("Download RIFE AI Engine (GPU)"),
+                                        )
+                                        .clicked()
+                                    {
+                                        request_download = Some(ManagedTool::Rife);
+                                    }
+                                });
+                                if render_tool_download_progress(
+                                    ui,
+                                    ManagedTool::Rife,
+                                    active_dl_status.as_ref(),
+                                ) {
+                                    cancel_download = true;
+                                }
+                            }
+                            if let Some(esrgan_path) = &bins.realesrgan_path {
+                                ui.monospace(format!("realesrgan: {}", esrgan_path.display()));
+                                if let Some(esrgan_ver) = &bins.realesrgan_version {
+                                    ui.monospace(format!("esrgan ver: {esrgan_ver}"));
+                                }
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.monospace("realesrgan: Not installed (optional AI Super Resolution)");
+                                    if ui
+                                        .add_enabled(
+                                            !dl_busy,
+                                            egui::Button::new("Download Real-ESRGAN AI Engine (GPU)"),
+                                        )
+                                        .clicked()
+                                    {
+                                        request_download = Some(ManagedTool::RealEsrgan);
+                                    }
+                                });
+                                if render_tool_download_progress(
+                                    ui,
+                                    ManagedTool::RealEsrgan,
+                                    active_dl_status.as_ref(),
+                                ) {
+                                    cancel_download = true;
+                                }
+                            }
+                            if let Some(w2x_path) = &bins.waifu2x_path {
+                                ui.monospace(format!("waifu2x:    {}", w2x_path.display()));
+                                if let Some(w2x_ver) = &bins.waifu2x_version {
+                                    ui.monospace(format!("w2x ver:    {w2x_ver}"));
+                                }
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.monospace("waifu2x:    Not installed (optional AI Denoise)");
+                                    if ui
+                                        .add_enabled(
+                                            !dl_busy,
+                                            egui::Button::new("Download Waifu2x AI Engine (GPU)"),
+                                        )
+                                        .clicked()
+                                    {
+                                        request_download = Some(ManagedTool::Waifu2x);
+                                    }
+                                });
+                                if render_tool_download_progress(
+                                    ui,
+                                    ManagedTool::Waifu2x,
+                                    active_dl_status.as_ref(),
+                                ) {
+                                    cancel_download = true;
+                                }
+                            }
+                            if let Some(gpu_name) = &self.gpu_framegen_device {
+                                ui.monospace(format!("gpu flow:   {gpu_name}"));
+                            } else {
+                                ui.monospace("gpu flow:   No compute adapter detected");
+                            }
+                            ui.separator();
+                            ui.label(
+                                RichText::new("AI ONNX Filter Models (In-Process CoreML/DirectML/CPU):")
+                                    .strong(),
+                            );
+                            for (tool, path_opt, label) in [
+                                (
+                                    ManagedTool::LamaInpaint,
+                                    bins.lama_model_path.as_deref(),
+                                    "lama:       ",
+                                ),
+                                (
+                                    ManagedTool::ZeroDceLowLight,
+                                    bins.zero_dce_model_path.as_deref(),
+                                    "zero-dce++: ",
+                                ),
+                                (
+                                    ManagedTool::DdColor,
+                                    bins.ddcolor_model_path.as_deref(),
+                                    "ddcolor:    ",
+                                ),
+                                (
+                                    ManagedTool::NafnetDeblur,
+                                    bins.nafnet_model_path.as_deref(),
+                                    "nafnet:     ",
+                                ),
+                            ] {
+                                if let Some(p) = path_opt {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.monospace(format!("{label}{}", p.display()));
+                                        ui.label(
+                                            RichText::new("[Ready]")
+                                                .small()
+                                                .color(Color32::from_rgb(110, 225, 145)),
+                                        );
+                                    });
+                                } else {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.monospace(format!("{label}Not installed"));
+                                        if ui
+                                            .add_enabled(
+                                                !dl_busy,
+                                                egui::Button::new(format!(
+                                                    "Download {}",
+                                                    tool.display_name()
+                                                ))
+                                                .small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            request_download = Some(tool);
+                                        }
+                                    });
+                                    if render_tool_download_progress(
+                                        ui,
+                                        tool,
+                                        active_dl_status.as_ref(),
+                                    ) {
+                                        cancel_download = true;
+                                    }
+                                }
+                            }
+                            ui.separator();
+                            ui.label(
+                                RichText::new(format!(
+                                    "Hardware Accelerators: {}",
+                                    self.capabilities.hwaccels.join(", ")
+                                ))
+                                .strong(),
+                            );
+                            ui.label(format!(
+                                "Detected {} video encoders and {} audio encoders.",
+                                self.capabilities.video_encoders.len(),
+                                self.capabilities.audio_encoders.len()
                             ));
-                            ui.monospace(format!(
-                                "Cache hits:    {}  |  Misses: {}  |  Hit rate: {:.1}%",
-                                c.hits,
-                                c.misses,
-                                c.hit_rate_percent()
-                            ));
+                            ui.separator();
+                            ui.label(
+                                RichText::new("Preview Frame Cache & Decoding Telemetry:").strong(),
+                            );
+                            if let Some(sample) = &self.preview_latency {
+                                ui.monospace(format!(
+                                    "Preview ready: {:.1} ms | wait {:.1} | filters {:.1} | scope {:.1} | texture prep {:.1}",
+                                    sample.total_ms,
+                                    sample.wait_ms,
+                                    sample.filters_ms,
+                                    sample.histogram_ms,
+                                    sample.texture_ms
+                                ));
+                                ui.label("CPU timings include polling and preparation; GPU upload/presentation is not measured.");
+                            }
+                            if let Some(engine) = &self.preview_engine {
+                                let c = &engine.cache;
+                                ui.monospace(format!(
+                                    "Cached frames: {} / {}  ({:.1} MB)",
+                                    c.len(),
+                                    c.capacity(),
+                                    c.memory_bytes() as f64 / (1024.0 * 1024.0)
+                                ));
+                                ui.monospace(format!(
+                                    "Cache hits:    {}  |  Misses: {}  |  Hit rate: {:.1}%",
+                                    c.hits,
+                                    c.misses,
+                                    c.hit_rate_percent()
+                                ));
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut self.settings.prefer_hardware_decode,
+                                    "Prefer Hardware-Accelerated Decoding (-hwaccel auto)",
+                                )
+                                .changed()
+                            {
+                                let _ = self.settings.save(&self.paths);
+                            }
+                            ui.separator();
+                            ui.label(RichText::new("Managed Tool Updates:").strong());
+                            ui.horizontal_wrapped(|ui| {
+                                if checking_updates {
+                                    ui.spinner();
+                                    ui.label("Checking for updates…");
+                                } else if ui.button("Check for Updates").clicked() {
+                                    check_updates_now = true;
+                                }
+                                if let Some(err) = &update_err {
+                                    ui.label(
+                                        RichText::new(err)
+                                            .small()
+                                            .color(Color32::from_rgb(245, 165, 95)),
+                                    );
+                                }
+                            });
+                            for info in &updates_snapshot {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.monospace(format!("{}:", info.tool.display_name()));
+                                    match &info.installed_version {
+                                        Some(inst) if info.update_available => {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{inst} -> {} (update available)",
+                                                    info.latest_display_version
+                                                ))
+                                                .small()
+                                                .color(Color32::from_rgb(245, 195, 95)),
+                                            );
+                                            if ui
+                                                .add_enabled(
+                                                    !dl_busy,
+                                                    egui::Button::new("Update Now").small(),
+                                                )
+                                                .clicked()
+                                            {
+                                                request_download = Some(info.tool);
+                                            }
+                                        }
+                                        Some(inst) => {
+                                            ui.label(
+                                                RichText::new(format!("{inst} (up to date)"))
+                                                    .small()
+                                                    .color(Color32::from_rgb(110, 225, 145)),
+                                            );
+                                        }
+                                        None => {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "latest: {} (system/not managed)",
+                                                    info.latest_display_version
+                                                ))
+                                                .small()
+                                                .weak(),
+                                            );
+                                        }
+                                    }
+                                });
+                                if matches!(
+                                    info.tool,
+                                    ManagedTool::Ffmpeg
+                                        | ManagedTool::Rife
+                                        | ManagedTool::RealEsrgan
+                                        | ManagedTool::Waifu2x
+                                ) && render_tool_download_progress(
+                                    ui,
+                                    info.tool,
+                                    active_dl_status.as_ref(),
+                                ) {
+                                    cancel_download = true;
+                                }
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut self.settings.auto_check_tool_updates,
+                                    "Check for managed tool updates daily on startup",
+                                )
+                                .changed()
+                            {
+                                let _ = self.settings.save(&self.paths);
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut self.settings.auto_update_managed_tools,
+                                    "Automatically install updates for CutDub-managed tools",
+                                )
+                                .changed()
+                            {
+                                let _ = self.settings.save(&self.paths);
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("FFmpeg setup required")
+                                    .color(Color32::from_rgb(255, 110, 110)),
+                            );
+                            if let Some(error) = &self.toolchain_error {
+                                ui.label(error);
+                            }
+                            ui.add_space(8.0);
+                            if ui
+                                .add_enabled(
+                                    !dl_busy,
+                                    egui::Button::new("Download & Install FFmpeg Automatically"),
+                                )
+                                .clicked()
+                            {
+                                request_download = Some(ManagedTool::Ffmpeg);
+                            }
+                            if render_tool_download_progress(
+                                ui,
+                                ManagedTool::Ffmpeg,
+                                active_dl_status.as_ref(),
+                            ) {
+                                cancel_download = true;
+                            }
+                            ui.add_space(10.0);
+                            ui.label("Or install FFmpeg manually, including ffprobe, and restart CutDub:");
+                            #[cfg(target_os = "macos")]
+                            ui.monospace("brew install ffmpeg");
+                            #[cfg(target_os = "linux")]
+                            ui.label("On Debian / Ubuntu: sudo apt install ffmpeg");
+                            #[cfg(target_os = "windows")]
+                            ui.monospace("winget install Gyan.FFmpeg");
+                            ui.add_space(8.0);
+                            ui.label("Already installed? Make sure both executables are on PATH, or set their full paths before launching CutDub:");
+                            ui.monospace("CUTDUB_FFMPEG=/path/to/ffmpeg");
+                            ui.monospace("CUTDUB_FFPROBE=/path/to/ffprobe");
+                            ui.label("If an executable was found but could not run, check its permissions and required libraries.");
                         }
-                        if ui
-                            .checkbox(
-                                &mut self.settings.prefer_hardware_decode,
-                                "Prefer Hardware-Accelerated Decoding (-hwaccel auto)",
-                            )
-                            .changed()
-                        {
-                            let _ = self.settings.save(&self.paths);
-                        }
-                    } else {
-                        ui.label(
-                            RichText::new("FFmpeg setup required")
-                                .color(Color32::from_rgb(255, 110, 110)),
-                        );
-                        if let Some(error) = &self.toolchain_error {
-                            ui.label(error);
-                        }
-                        ui.add_space(8.0);
-                        ui.label("Install FFmpeg, including ffprobe, and restart CutDub.");
-                        #[cfg(target_os = "macos")]
-                        ui.monospace("brew install ffmpeg");
-                        #[cfg(target_os = "linux")]
-                        ui.label("On Debian / Ubuntu: sudo apt install ffmpeg");
-                        #[cfg(target_os = "windows")]
-                        ui.monospace("winget install Gyan.FFmpeg");
-                        ui.add_space(8.0);
-                        ui.label("Already installed? Make sure both executables are on PATH, or set their full paths before launching CutDub:");
-                        ui.monospace("CUTDUB_FFMPEG=/path/to/ffmpeg");
-                        ui.monospace("CUTDUB_FFPROBE=/path/to/ffprobe");
-                        ui.label("If an executable was found but could not run, check its permissions and required libraries.");
+                    });
+            };
+
+            let vp_id = egui::ViewportId::from_hash_of("cutdub_dialog_ffmpeg");
+            let builder = egui::ViewportBuilder::default()
+                .with_title("FFmpeg Toolchain & Capabilities")
+                .with_inner_size([640.0, 560.0])
+                .with_min_inner_size([480.0, 360.0])
+                .with_resizable(true);
+            ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
+                if dl_busy || checking_updates {
+                    vp_ctx.request_repaint_after(Duration::from_millis(50));
+                }
+                if class == egui::ViewportClass::Embedded {
+                    egui::Window::new("FFmpeg Toolchain & Capabilities")
+                        .open(&mut open)
+                        .resizable(true)
+                        .default_width(620.0)
+                        .default_height(520.0)
+                        .show(vp_ctx, |ui| render_ffmpeg_body(ui));
+                } else {
+                    if vp_ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape))
+                    {
+                        open = false;
                     }
-                });
+                    egui::CentralPanel::default().show(vp_ctx, |ui| {
+                        render_ffmpeg_body(ui);
+                    });
+                }
+            });
+
+            if cancel_download {
+                if let Some(h) = &self.tool_download {
+                    h.cancel();
+                }
+                ctx.request_repaint();
+            }
+            if check_updates_now {
+                self.trigger_tool_update_check(true);
+                ctx.request_repaint();
+            }
+            if let Some(tool) = request_download {
+                self.start_managed_tool_download(tool);
+                ctx.request_repaint();
+            }
             self.show_ffmpeg_dialog = open;
         }
 
         // 4. About Dialog
         if self.show_about_dialog {
             let mut open = self.show_about_dialog;
-            egui::Window::new("About CutDub")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.heading(format!("CutDub (ReDub) v{}", env!("CARGO_PKG_VERSION")));
-                    ui.label("Modern Cross-Platform Precision Video Processor & VirtualDub2 Successor");
-                    ui.add_space(6.0);
-                    ui.label("Built with Rust, egui/eframe (wgpu), and FFmpeg.");
-                    ui.label("Features frame-accurate VFR/CFR navigation, lossless Direct Stream Copy with keyframe analysis, non-destructive EDL editing, real-time video filters, and asynchronous export.");
-                });
+            let render_about_body = |ui: &mut Ui| {
+                ui.heading(format!("CutDub (ReDub) v{}", env!("CARGO_PKG_VERSION")));
+                ui.label("Modern Cross-Platform Precision Video Processor & VirtualDub2 Successor");
+                ui.add_space(6.0);
+                ui.label("Built with Rust, egui/eframe (wgpu), and FFmpeg.");
+                ui.label("Features frame-accurate VFR/CFR navigation, lossless Direct Stream Copy with keyframe analysis, non-destructive EDL editing, real-time video filters, and asynchronous export.");
+            };
+
+            let vp_id = egui::ViewportId::from_hash_of("cutdub_dialog_about");
+            let builder = egui::ViewportBuilder::default()
+                .with_title("About CutDub")
+                .with_inner_size([460.0, 190.0])
+                .with_min_inner_size([360.0, 160.0])
+                .with_resizable(true);
+            ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
+                if class == egui::ViewportClass::Embedded {
+                    egui::Window::new("About CutDub")
+                        .open(&mut open)
+                        .collapsible(false)
+                        .resizable(true)
+                        .default_width(440.0)
+                        .show(vp_ctx, |ui| render_about_body(ui));
+                } else {
+                    if vp_ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape))
+                    {
+                        open = false;
+                    }
+                    egui::CentralPanel::default().show(vp_ctx, |ui| {
+                        render_about_body(ui);
+                    });
+                }
+            });
             self.show_about_dialog = open;
         }
+
+        // 5. Frame Rate, Slow Motion & AI Frame Generation Dialog
+        if self.show_framerate_dialog {
+            let mut open = self.show_framerate_dialog;
+            let mut close_dialog = false;
+            let mut apply_settings = false;
+            let mut reset_settings = false;
+            let mut locate_rife = false;
+            let mut download_rife = false;
+            let mut cancel_rife_dl = false;
+            let active_dl_status = self.tool_download_status.clone();
+            let dl_busy = self.tool_download.is_some();
+
+            let src_fps = self
+                .project
+                .primary_source()
+                .map(|s| s.timing.nominal_fps.as_f64())
+                .filter(|&f| f.is_finite() && f > 0.01)
+                .unwrap_or(30.0);
+            let video_dur_secs = self
+                .project
+                .total_duration()
+                .as_seconds_f64()
+                .max(0.0);
+
+            // Sync draft numeric values while editing
+            if matches!(self.framerate_draft.source_mode, SourceFpsMode::AssumeFps(_)) {
+                if let Ok(v) = self.framerate_assume_input.trim().parse::<f64>() {
+                    if v.is_finite() && v > 0.0 {
+                        self.framerate_draft.source_mode =
+                            SourceFpsMode::AssumeFps(v.clamp(0.1, 1000.0));
+                    }
+                }
+            }
+            if matches!(
+                self.framerate_draft.source_mode,
+                SourceFpsMode::SpeedMultiplier(_)
+            ) {
+                if let Ok(v) = self.framerate_speed_input.trim().parse::<f64>() {
+                    if v.is_finite() && v > 0.0 {
+                        self.framerate_draft.source_mode =
+                            SourceFpsMode::SpeedMultiplier(v.clamp(0.05, 8.0));
+                    }
+                }
+            }
+            if matches!(
+                self.framerate_draft.conversion_mode,
+                FrameRateConversionMode::ConvertToFps(_)
+            ) {
+                if let Ok(v) = self.framerate_convert_input.trim().parse::<f64>() {
+                    if v.is_finite() && v > 0.0 {
+                        self.framerate_draft.conversion_mode =
+                            FrameRateConversionMode::ConvertToFps(v.clamp(0.1, 1000.0));
+                    }
+                }
+            }
+
+            let resolved =
+                self.framerate_draft
+                    .resolve(src_fps, video_dur_secs, None, None);
+            let has_gpu = self.gpu_framegen_device.is_some();
+            let has_rife = self
+                .binaries
+                .as_ref()
+                .is_some_and(|b| b.rife_path.is_some());
+            let rife_update_available = self
+                .tool_updates
+                .iter()
+                .any(|i| i.tool == ManagedTool::Rife && i.update_available);
+            let active_sel = self.project.selection_range();
+
+            let mut render_fr_body = |ui: &mut Ui| {
+                // Live Summary Banner
+                egui::Frame::group(ui.style())
+                    .fill(Color32::from_rgb(20, 28, 38))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let frame_mult = resolved.output_fps / resolved.assumed_fps.max(0.01);
+                        let new_dur = if resolved.assume_speed_factor > 0.0 {
+                            video_dur_secs / resolved.assume_speed_factor
+                        } else {
+                            video_dur_secs
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            if (resolved.assume_speed_factor - 1.0).abs() > 0.005 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{:.3}× {}",
+                                        resolved.assume_speed_factor,
+                                        if resolved.assume_speed_factor < 1.0 {
+                                            "Slow-Mo"
+                                        } else {
+                                            "Speed"
+                                        }
+                                    ))
+                                    .strong()
+                                    .size(15.0)
+                                    .color(Color32::from_rgb(255, 205, 115)),
+                                );
+                                ui.separator();
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "{:.3} fps -> {:.3} fps",
+                                    resolved.src_fps, resolved.output_fps
+                                ))
+                                .strong()
+                                .size(15.0)
+                                .color(Color32::from_rgb(130, 200, 255)),
+                            );
+                            ui.separator();
+                            ui.label(format!("Frames: {frame_mult:.2}×"));
+                            if video_dur_secs > 0.01 {
+                                ui.separator();
+                                ui.label(format!(
+                                    "Duration: {video_dur_secs:.2}s -> {new_dur:.2}s"
+                                ));
+                            }
+                            if resolved.has_conversion && resolved.decimate_factor.is_none() {
+                                ui.separator();
+                                ui.label(
+                                    RichText::new(resolved.interpolation.short_label())
+                                        .color(Color32::from_rgb(110, 225, 155)),
+                                );
+                            }
+                        });
+                    });
+
+                ui.add_space(6.0);
+                // AI Slow Motion Quick Presets
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("AI Slow Motion:").strong());
+                    for (label, speed) in [
+                        ("Normal (1×)", 1.0f64),
+                        ("0.5× Slow-Mo (2× slower)", 0.5),
+                        ("0.25× Cinema (4× slower)", 0.25),
+                        ("0.125× Ultra (8× slower)", 0.125),
+                    ] {
+                        let is_active = match self.framerate_draft.source_mode {
+                            SourceFpsMode::NoChange => (speed - 1.0).abs() < 1e-4,
+                            SourceFpsMode::SpeedMultiplier(m) => (m - speed).abs() < 1e-4,
+                            _ => false,
+                        };
+                        if ui.selectable_label(is_active, label).clicked() {
+                            if (speed - 1.0).abs() < 1e-4 {
+                                self.framerate_draft.source_mode = SourceFpsMode::NoChange;
+                                self.framerate_speed_input = "1.000".to_string();
+                            } else {
+                                self.framerate_draft.source_mode =
+                                    SourceFpsMode::SpeedMultiplier(speed);
+                                self.framerate_speed_input = format!("{speed:.3}");
+                                if matches!(
+                                    self.framerate_draft.conversion_mode,
+                                    FrameRateConversionMode::NoConversion
+                                        | FrameRateConversionMode::DecimateBy(_)
+                                ) {
+                                    self.framerate_draft.conversion_mode =
+                                        FrameRateConversionMode::ConvertToFps(src_fps);
+                                    self.framerate_convert_input = format!("{src_fps:.3}");
+                                }
+                                if matches!(
+                                    self.framerate_draft.interpolation,
+                                    FrameInterpolationMethod::DropDuplicate
+                                        | FrameInterpolationMethod::FrameBlend
+                                ) {
+                                    self.framerate_draft.interpolation = if has_rife {
+                                        FrameInterpolationMethod::AiRifeGpu
+                                    } else if has_gpu {
+                                        FrameInterpolationMethod::GpuOpticalFlow
+                                    } else {
+                                        FrameInterpolationMethod::OpticalFlowBalanced
+                                    };
+                                }
+                                if speed <= 0.25 {
+                                    self.framerate_draft.mute_audio_on_speed_change = true;
+                                }
+                            }
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // 1. Source Rate Adjustment (Assume FPS / Playback Speed)
+                ui.group(|ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("1. Source Rate Adjustment (Assume FPS / Speed)").strong(),
+                    );
+                    let is_no_change =
+                        matches!(self.framerate_draft.source_mode, SourceFpsMode::NoChange);
+                    if ui
+                        .radio(
+                            is_no_change,
+                            format!("No change (source: {src_fps:.3} fps)"),
+                        )
+                        .clicked()
+                    {
+                        self.framerate_draft.source_mode = SourceFpsMode::NoChange;
+                    }
+
+                    let is_speed = matches!(
+                        self.framerate_draft.source_mode,
+                        SourceFpsMode::SpeedMultiplier(_)
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.radio(is_speed, "Playback speed multiplier:").clicked() {
+                            let v = self
+                                .framerate_speed_input
+                                .trim()
+                                .parse::<f64>()
+                                .unwrap_or(0.5)
+                                .clamp(0.05, 8.0);
+                            self.framerate_draft.source_mode = SourceFpsMode::SpeedMultiplier(v);
+                        }
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.framerate_speed_input)
+                                    .desired_width(64.0),
+                            )
+                            .changed()
+                            && is_speed
+                        {
+                            if let Ok(v) = self.framerate_speed_input.trim().parse::<f64>() {
+                                if v.is_finite() && v > 0.0 {
+                                    self.framerate_draft.source_mode =
+                                        SourceFpsMode::SpeedMultiplier(v.clamp(0.05, 8.0));
+                                }
+                            }
+                        }
+                        ui.label("×");
+                    });
+
+                    let is_assume =
+                        matches!(self.framerate_draft.source_mode, SourceFpsMode::AssumeFps(_));
+                    ui.horizontal(|ui| {
+                        if ui.radio(is_assume, "Assume FPS:").clicked() {
+                            let v = self
+                                .framerate_assume_input
+                                .trim()
+                                .parse::<f64>()
+                                .unwrap_or(src_fps)
+                                .clamp(0.1, 1000.0);
+                            self.framerate_draft.source_mode = SourceFpsMode::AssumeFps(v);
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.framerate_assume_input)
+                                .desired_width(72.0),
+                        );
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_space(20.0);
+                        for preset in [23.976f64, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0, 120.0] {
+                            let label = if (preset - preset.round()).abs() < 0.01 {
+                                format!("{}", preset as u32)
+                            } else {
+                                format!("{preset:.3}")
+                            };
+                            if ui.small_button(label).clicked() {
+                                self.framerate_assume_input = format!("{preset:.3}");
+                                self.framerate_draft.source_mode =
+                                    SourceFpsMode::AssumeFps(preset);
+                            }
+                        }
+                    });
+
+                    let is_match = matches!(
+                        self.framerate_draft.source_mode,
+                        SourceFpsMode::MatchAudioDuration
+                    );
+                    if ui.radio(is_match, "Match audio duration").clicked() {
+                        self.framerate_draft.source_mode = SourceFpsMode::MatchAudioDuration;
+                    }
+
+                    ui.checkbox(
+                        &mut self.framerate_draft.sync_audio_tempo,
+                        "Sync audio tempo (atempo) when changing source rate",
+                    );
+                    ui.checkbox(
+                        &mut self.framerate_draft.mute_audio_on_speed_change,
+                        "Mute audio when changing speed (recommended for 0.25× / 0.125× slow-mo)",
+                    );
+                    if let Some((in_f, out_f)) = active_sel {
+                        let mut sel_only = self.framerate_draft.active_frame_range.is_some();
+                        if ui
+                            .checkbox(
+                                &mut sel_only,
+                                format!(
+                                    "Apply slow-motion / speed change only to active selection ({in_f}..{out_f})"
+                                ),
+                            )
+                            .changed()
+                        {
+                            self.framerate_draft.active_frame_range = if sel_only {
+                                Some((in_f, out_f))
+                            } else {
+                                None
+                            };
+                        }
+                    } else if let Some((r0, r1)) = self.framerate_draft.active_frame_range {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Speed-ramp range active: frames {r0}..{r1}"
+                                ))
+                                .small()
+                                .color(Color32::from_rgb(245, 200, 110)),
+                            );
+                            if ui.small_button("Clear range").clicked() {
+                                self.framerate_draft.active_frame_range = None;
+                            }
+                        });
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // 2. Frame Rate Conversion (Change FPS)
+                ui.group(|ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("2. Frame Rate Conversion (Preserves Duration)").strong(),
+                    );
+                    let is_no_conv = matches!(
+                        self.framerate_draft.conversion_mode,
+                        FrameRateConversionMode::NoConversion
+                    );
+                    if ui
+                        .radio(is_no_conv, "Process all frames (no conversion)")
+                        .clicked()
+                    {
+                        self.framerate_draft.conversion_mode =
+                            FrameRateConversionMode::NoConversion;
+                    }
+
+                    let mut decimate_n = match self.framerate_draft.conversion_mode {
+                        FrameRateConversionMode::DecimateBy(n) => n.clamp(2, 16),
+                        _ => 2,
+                    };
+                    let is_decimate = matches!(
+                        self.framerate_draft.conversion_mode,
+                        FrameRateConversionMode::DecimateBy(_)
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.radio(is_decimate, "Decimate by N:").clicked() {
+                            self.framerate_draft.conversion_mode =
+                                FrameRateConversionMode::DecimateBy(decimate_n);
+                        }
+                        if ui
+                            .add(egui::DragValue::new(&mut decimate_n).range(2..=16))
+                            .changed()
+                        {
+                            self.framerate_draft.conversion_mode =
+                                FrameRateConversionMode::DecimateBy(decimate_n);
+                        }
+                        for (n, lbl) in [(2, "2 (Every 2nd)"), (3, "3"), (4, "4")] {
+                            if ui.small_button(lbl).clicked() {
+                                self.framerate_draft.conversion_mode =
+                                    FrameRateConversionMode::DecimateBy(n);
+                            }
+                        }
+                    });
+
+                    let is_convert = matches!(
+                        self.framerate_draft.conversion_mode,
+                        FrameRateConversionMode::ConvertToFps(_)
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.radio(is_convert, "Convert to target FPS:").clicked() {
+                            let v = self
+                                .framerate_convert_input
+                                .trim()
+                                .parse::<f64>()
+                                .unwrap_or((resolved.assumed_fps * 2.0).min(240.0))
+                                .clamp(0.1, 1000.0);
+                            self.framerate_draft.conversion_mode =
+                                FrameRateConversionMode::ConvertToFps(v);
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.framerate_convert_input)
+                                .desired_width(72.0),
+                        );
+                        for mult in [2u32, 3, 4] {
+                            if ui.small_button(format!("{mult}×")).clicked() {
+                                let v = (resolved.assumed_fps * mult as f64).min(1000.0);
+                                self.framerate_convert_input = format!("{v:.3}");
+                                self.framerate_draft.conversion_mode =
+                                    FrameRateConversionMode::ConvertToFps(v);
+                            }
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_space(20.0);
+                        for preset in [
+                            23.976f64, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0, 120.0, 144.0,
+                            240.0,
+                        ] {
+                            let label = if (preset - preset.round()).abs() < 0.01 {
+                                format!("{}", preset as u32)
+                            } else {
+                                format!("{preset:.3}")
+                            };
+                            if ui.small_button(label).clicked() {
+                                self.framerate_convert_input = format!("{preset:.3}");
+                                self.framerate_draft.conversion_mode =
+                                    FrameRateConversionMode::ConvertToFps(preset);
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+
+                // 3. Frame Generation & Interpolation Engine
+                let interp_active = matches!(
+                    self.framerate_draft.conversion_mode,
+                    FrameRateConversionMode::ConvertToFps(_)
+                );
+                ui.add_enabled_ui(interp_active, |ui| {
+                    ui.group(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new("3. Frame Generation & Interpolation Engine").strong(),
+                        );
+                        for method in FrameInterpolationMethod::ALL {
+                            let available = match method {
+                                FrameInterpolationMethod::GpuOpticalFlow => has_gpu,
+                                FrameInterpolationMethod::AiRifeGpu => has_rife,
+                                _ => true,
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_enabled_ui(available, |ui| {
+                                    let selected = self.framerate_draft.interpolation == method;
+                                    if ui.radio(selected, method.label()).clicked() {
+                                        self.framerate_draft.interpolation = method;
+                                    }
+                                });
+                                match method {
+                                    FrameInterpolationMethod::GpuOpticalFlow => {
+                                        if let Some(dev) = &self.gpu_framegen_device {
+                                            ui.label(
+                                                RichText::new(format!("[{dev}]"))
+                                                    .small()
+                                                    .color(Color32::from_rgb(110, 225, 145)),
+                                            );
+                                        } else {
+                                            ui.label(
+                                                RichText::new("[No GPU adapter]")
+                                                    .small()
+                                                    .color(Color32::from_rgb(240, 170, 90)),
+                                            );
+                                        }
+                                    }
+                                    FrameInterpolationMethod::AiRifeGpu => {
+                                        if has_rife {
+                                            ui.label(
+                                                RichText::new("[Ready]")
+                                                    .small()
+                                                    .color(Color32::from_rgb(110, 225, 145)),
+                                            );
+                                            if rife_update_available
+                                                && ui
+                                                    .add_enabled(
+                                                        !dl_busy,
+                                                        egui::Button::new("Update RIFE").small(),
+                                                    )
+                                                    .clicked()
+                                            {
+                                                download_rife = true;
+                                            }
+                                        } else {
+                                            if ui
+                                                .add_enabled(
+                                                    !dl_busy,
+                                                    egui::Button::new("Download RIFE AI…").small(),
+                                                )
+                                                .clicked()
+                                            {
+                                                download_rife = true;
+                                            }
+                                            if ui.small_button("Locate…").clicked() {
+                                                locate_rife = true;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_space(22.0);
+                                ui.label(RichText::new(method.description()).small().weak());
+                            });
+                            if method == FrameInterpolationMethod::AiRifeGpu
+                                && (!has_rife
+                                    || rife_update_available
+                                    || active_dl_status
+                                        .as_ref()
+                                        .is_some_and(|(t, _, _, _)| *t == ManagedTool::Rife))
+                            {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(22.0);
+                                    if render_tool_download_progress(
+                                        ui,
+                                        ManagedTool::Rife,
+                                        active_dl_status.as_ref(),
+                                    ) {
+                                        cancel_rife_dl = true;
+                                    }
+                                });
+                            }
+                            if method == FrameInterpolationMethod::GpuOpticalFlow
+                                && self.framerate_draft.interpolation
+                                    == FrameInterpolationMethod::GpuOpticalFlow
+                                && has_gpu
+                            {
+                                ui.add_space(3.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add_space(22.0);
+                                    ui.label(
+                                        RichText::new("GPU Optical Flow Quality:")
+                                            .small()
+                                            .strong(),
+                                    );
+                                    egui::ComboBox::from_id_salt("gpu_flow_quality_combo")
+                                        .selected_text(self.framerate_draft.gpu_quality.label())
+                                        .show_ui(ui, |ui| {
+                                            for q in GpuOpticalFlowQuality::ALL {
+                                                ui.selectable_value(
+                                                    &mut self.framerate_draft.gpu_quality,
+                                                    q,
+                                                    q.label(),
+                                                );
+                                            }
+                                        });
+                                    if self.framerate_draft.gpu_quality
+                                        == GpuOpticalFlowQuality::Auto
+                                    {
+                                        if let Some((rec, ms)) = self.gpu_auto_recommendation {
+                                            let note = if ms <= 0.0 {
+                                                format!(
+                                                    "(Auto -> {} · software GPU)",
+                                                    rec.short_label()
+                                                )
+                                            } else {
+                                                format!(
+                                                    "(Auto -> {} · {ms:.1} ms probe)",
+                                                    rec.short_label()
+                                                )
+                                            };
+                                            ui.label(
+                                                RichText::new(note)
+                                                    .small()
+                                                    .color(Color32::from_rgb(125, 205, 255)),
+                                            );
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.add_space(22.0);
+                                    ui.label(
+                                        RichText::new(
+                                            self.framerate_draft.gpu_quality.description(),
+                                        )
+                                        .small()
+                                        .weak(),
+                                    );
+                                });
+                            }
+                        }
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut self.framerate_draft.scene_cut_detection,
+                            "Scene-cut detection (prevent morphing across hard cuts)",
+                        );
+                    });
+                });
+
+                if self.framerate_draft.requires_reencode()
+                    && self.export_settings.processing_mode != VideoProcessingMode::FullProcessing
+                {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Note: Applying a frame rate conversion will switch export mode to Full Processing Mode.",
+                        )
+                        .small()
+                        .color(Color32::from_rgb(245, 195, 100)),
+                    );
+                }
+            };
+
+            let mut render_fr_footer = |ui: &mut Ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Reset").clicked() {
+                        reset_settings = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Apply").clicked() {
+                            apply_settings = true;
+                            close_dialog = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close_dialog = true;
+                        }
+                    });
+                });
+            };
+
+            let vp_id = egui::ViewportId::from_hash_of("cutdub_dialog_framerate");
+            let builder = egui::ViewportBuilder::default()
+                .with_title("Frame Rate, Slow Motion & AI Frame Generation")
+                .with_inner_size([660.0, 680.0])
+                .with_min_inner_size([520.0, 420.0])
+                .with_resizable(true);
+            ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
+                if dl_busy {
+                    vp_ctx.request_repaint_after(Duration::from_millis(50));
+                }
+                if class == egui::ViewportClass::Embedded {
+                    egui::Window::new("Frame Rate, Slow Motion & AI Frame Generation")
+                        .open(&mut open)
+                        .collapsible(false)
+                        .resizable(true)
+                        .default_width(640.0)
+                        .max_width(720.0)
+                        .default_height(640.0)
+                        .show(vp_ctx, |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(560.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| render_fr_body(ui));
+                            ui.separator();
+                            render_fr_footer(ui);
+                        });
+                } else {
+                    if vp_ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape))
+                    {
+                        open = false;
+                    }
+                    egui::TopBottomPanel::bottom("cutdub_fr_footer")
+                        .show_separator_line(true)
+                        .show(vp_ctx, |ui| {
+                            ui.add_space(4.0);
+                            render_fr_footer(ui);
+                            ui.add_space(4.0);
+                        });
+                    egui::CentralPanel::default().show(vp_ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| render_fr_body(ui));
+                    });
+                }
+            });
+
+            if cancel_rife_dl {
+                if let Some(h) = &self.tool_download {
+                    h.cancel();
+                }
+                ctx.request_repaint();
+            }
+            if download_rife {
+                self.start_managed_tool_download(ManagedTool::Rife);
+                ctx.request_repaint();
+            }
+            if locate_rife {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Locate rife-ncnn-vulkan executable")
+                    .pick_file()
+                {
+                    self.settings.custom_rife_path = Some(path.clone());
+                    let _ = self.settings.save(&self.paths);
+                    if let Ok(new_bins) = FfmpegBinaries::discover_all(
+                        self.settings.custom_ffmpeg_path.as_deref(),
+                        self.settings.custom_ffprobe_path.as_deref(),
+                        self.settings.custom_rife_path.as_deref(),
+                        self.settings.custom_realesrgan_path.as_deref(),
+                        self.settings.custom_waifu2x_path.as_deref(),
+                    ) {
+                        if new_bins.rife_path.is_some() {
+                            self.framerate_draft.interpolation = FrameInterpolationMethod::AiRifeGpu;
+                            self.set_status(
+                                format!("Enabled RIFE AI GPU frame generation ({})", path.display()),
+                                false,
+                            );
+                        } else {
+                            self.set_status(
+                                format!(
+                                    "Selected binary '{}' did not respond as rife-ncnn-vulkan",
+                                    path.display()
+                                ),
+                                true,
+                            );
+                        }
+                        self.binaries = Some(new_bins);
+                    }
+                }
+                ctx.request_repaint();
+            }
+
+            if reset_settings {
+                self.framerate_draft = FrameRateSettings::default();
+                self.framerate_assume_input = format!("{src_fps:.3}");
+                self.framerate_speed_input = "1.000".to_string();
+                self.framerate_convert_input = format!("{:.3}", (src_fps * 2.0).min(240.0));
+                ctx.request_repaint();
+            }
+            if apply_settings {
+                if matches!(self.framerate_draft.source_mode, SourceFpsMode::AssumeFps(_)) {
+                    if let Ok(v) = self.framerate_assume_input.trim().parse::<f64>() {
+                        if v.is_finite() && v > 0.0 {
+                            self.framerate_draft.source_mode =
+                                SourceFpsMode::AssumeFps(v.clamp(0.1, 1000.0));
+                        }
+                    }
+                }
+                if matches!(
+                    self.framerate_draft.source_mode,
+                    SourceFpsMode::SpeedMultiplier(_)
+                ) {
+                    if let Ok(v) = self.framerate_speed_input.trim().parse::<f64>() {
+                        if v.is_finite() && v > 0.0 {
+                            self.framerate_draft.source_mode =
+                                SourceFpsMode::SpeedMultiplier(v.clamp(0.05, 8.0));
+                        }
+                    }
+                }
+                if matches!(
+                    self.framerate_draft.conversion_mode,
+                    FrameRateConversionMode::ConvertToFps(_)
+                ) {
+                    if let Ok(v) = self.framerate_convert_input.trim().parse::<f64>() {
+                        if v.is_finite() && v > 0.0 {
+                            self.framerate_draft.conversion_mode =
+                                FrameRateConversionMode::ConvertToFps(v.clamp(0.1, 1000.0));
+                        }
+                    }
+                }
+                self.export_settings.frame_rate = self.framerate_draft.clone();
+                self.export_settings.custom_fps = None;
+                if self.export_settings.frame_rate.requires_reencode()
+                    && self.export_settings.processing_mode != VideoProcessingMode::FullProcessing
+                {
+                    self.export_settings.processing_mode = VideoProcessingMode::FullProcessing;
+                }
+                self.set_status(
+                    format!(
+                        "Frame rate updated: {}",
+                        self.export_settings.frame_rate.summary_label()
+                    ),
+                    false,
+                );
+                ctx.request_repaint();
+            }
+            self.show_framerate_dialog = open && !close_dialog;
+        }
     }
+}
+
+fn focus_dialog_viewport(ctx: &Context, id: &'static str) {
+    ctx.send_viewport_cmd_to(
+        egui::ViewportId::from_hash_of(id),
+        egui::ViewportCommand::Focus,
+    );
 }
 
 impl eframe::App for CutDubApp {
@@ -7242,9 +10120,19 @@ impl eframe::App for CutDubApp {
         self.handle_keyboard_shortcuts(ctx);
         self.poll_background_tasks(ctx);
 
+        #[cfg(target_os = "macos")]
+        if let Some(mut menu) = self.native_menu.take() {
+            for cmd in menu.drain_commands() {
+                self.execute_menu_command(ctx, cmd);
+            }
+            self.native_menu = Some(menu);
+        }
+
         egui::TopBottomPanel::top("cutdub_top_bar").show(ctx, |ui| {
-            self.render_menu_bar(ui);
-            ui.separator();
+            if !self.native_menu_active() {
+                self.render_menu_bar(ui);
+                ui.separator();
+            }
             self.render_toolbar(ui);
         });
 
@@ -7276,7 +10164,82 @@ impl eframe::App for CutDubApp {
         });
 
         self.render_dialogs(ctx);
+
+        #[cfg(target_os = "macos")]
+        if let Some(mut menu) = self.native_menu.take() {
+            let undo_label = match self.project.undo_description() {
+                Some(d) => format!("Undo: {d}"),
+                None => "Undo".to_string(),
+            };
+            let redo_label = match self.project.redo_description() {
+                Some(d) => format!("Redo: {d}"),
+                None => "Redo".to_string(),
+            };
+            let delete_label = if self.project.selection_range().is_some() {
+                "Delete Selected Frames (⌫)".to_string()
+            } else {
+                "Delete Current Frame (⌫)".to_string()
+            };
+            let state = crate::native_menu::NativeMenuState {
+                is_loaded: self.project.is_loaded(),
+                can_export: self.project.is_loaded() && self.export_job.is_none(),
+                has_selection: self.project.selection_range().is_some(),
+                delete_label,
+                can_undo: self.project.can_undo(),
+                can_redo: self.project.can_redo(),
+                undo_label,
+                redo_label,
+                keyboard_focus: ctx.wants_keyboard_input(),
+                can_scan: self.project.is_loaded() && !self.is_scanning_timing,
+                preview_layout: self.preview_layout,
+                preview_zoom: self.preview_zoom,
+                show_inspector: self.show_right_sidebar,
+                processing_mode: self.export_settings.processing_mode,
+                recent_files: &self.settings.recent_files,
+                recent_projects: &self.settings.recent_projects,
+            };
+            menu.sync(&state);
+            self.native_menu = Some(menu);
+        }
     }
+}
+
+fn render_tool_download_progress(
+    ui: &mut Ui,
+    tool: ManagedTool,
+    status: Option<&(ManagedTool, String, u64, Option<u64>)>,
+) -> bool {
+    let Some((active_tool, stage, downloaded, total)) = status else {
+        return false;
+    };
+    if *active_tool != tool {
+        return false;
+    }
+    let mut cancelled = false;
+    ui.add_space(4.0);
+    let dl_mb = (*downloaded as f64) / (1024.0 * 1024.0);
+    if let Some(t) = total.filter(|&v| v > 0) {
+        let frac = (*downloaded as f32 / t as f32).clamp(0.0, 1.0);
+        let pct = (frac * 100.0).round();
+        let tot_mb = (t as f64) / (1024.0 * 1024.0);
+        ui.add(
+            egui::ProgressBar::new(frac)
+                .text(format!("{stage}  {pct:.0}% ({dl_mb:.1} / {tot_mb:.1} MB)")),
+        );
+    } else {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(if *downloaded > 0 {
+                format!("{stage}  ({dl_mb:.1} MB)")
+            } else {
+                stage.clone()
+            });
+        });
+    }
+    if ui.small_button("Cancel Download").clicked() {
+        cancelled = true;
+    }
+    cancelled
 }
 
 fn configure_dark_theme(ctx: &Context) {

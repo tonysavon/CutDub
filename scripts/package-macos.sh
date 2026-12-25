@@ -22,6 +22,11 @@ mkdir -p "${BUNDLE_DIR}/Contents/Resources"
 
 cp "target/${TARGET}/release/${BIN_NAME}" "${BUNDLE_DIR}/Contents/MacOS/${BIN_NAME}"
 chmod +x "${BUNDLE_DIR}/Contents/MacOS/${BIN_NAME}"
+for lib in "target/${TARGET}/release/"*.dylib; do
+    if [ -f "${lib}" ]; then
+        cp "${lib}" "${BUNDLE_DIR}/Contents/MacOS/"
+    fi
+done
 cp LICENSE README.md "${BUNDLE_DIR}/Contents/Resources/"
 cp assets/icons/CutDub.icns "${BUNDLE_DIR}/Contents/Resources/CutDub.icns"
 
@@ -54,7 +59,7 @@ cat > "${BUNDLE_DIR}/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-codesign --force --sign - "${BUNDLE_DIR}"
+codesign --force --deep --sign - "${BUNDLE_DIR}"
 codesign --verify --strict "${BUNDLE_DIR}"
 
 ARCHIVE_PATH="${DIST_DIR}/${APP_NAME}-${VERSION}-macos-${ARCH}.tar.gz"

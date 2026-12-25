@@ -11,6 +11,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
+mod downloader;
+pub use downloader::{
+    read_installed_manifest, start_tool_download, start_tool_update_check, InstalledToolManifest,
+    ManagedTool, ToolDownloadEvent, ToolDownloadHandle, ToolUpdateCheckHandle, ToolUpdateInfo,
+    DDCOLOR_MODEL_FILENAME, LAMA_MODEL_FILENAME, NAFNET_MODEL_FILENAME, ZERO_DCE_MODEL_FILENAME,
+};
+
 #[derive(Debug, Error)]
 pub enum PlatformError {
     #[error("FFmpeg binary not found. Looked in PATH and standard system directories.")]
@@ -29,7 +36,8 @@ pub enum PlatformError {
     Config(String),
 }
 
-/// Discovered and verified paths + versions for `ffmpeg`, `ffprobe`, and optional external encoders (such as `vvencapp`).
+/// Discovered and verified paths + versions for `ffmpeg`, `ffprobe`, and optional external tools
+/// (such as `vvencapp`, `rife-ncnn-vulkan`, and `realesrgan-ncnn-vulkan`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FfmpegBinaries {
     pub ffmpeg_path: PathBuf,
@@ -40,25 +48,82 @@ pub struct FfmpegBinaries {
     pub vvencapp_path: Option<PathBuf>,
     #[serde(default)]
     pub vvencapp_version: Option<String>,
+    #[serde(default)]
+    pub rife_path: Option<PathBuf>,
+    #[serde(default)]
+    pub rife_version: Option<String>,
+    #[serde(default)]
+    pub realesrgan_path: Option<PathBuf>,
+    #[serde(default)]
+    pub realesrgan_version: Option<String>,
+    #[serde(default)]
+    pub waifu2x_path: Option<PathBuf>,
+    #[serde(default)]
+    pub waifu2x_version: Option<String>,
+    #[serde(default)]
+    pub lama_model_path: Option<PathBuf>,
+    #[serde(default)]
+    pub zero_dce_model_path: Option<PathBuf>,
+    #[serde(default)]
+    pub ddcolor_model_path: Option<PathBuf>,
+    #[serde(default)]
+    pub nafnet_model_path: Option<PathBuf>,
 }
 
 impl FfmpegBinaries {
-    /// Discover `ffmpeg`, `ffprobe`, and optional `vvencapp` using user-configured overrides,
-    /// environment variables (`CUTDUB_FFMPEG` / `CUTDUB_FFPROBE` / `CUTDUB_VVENCAPP`), `PATH`,
-    /// and standard platform locations.
+    /// Discover `ffmpeg`, `ffprobe`, and optional `vvencapp` / `rife-ncnn-vulkan` /
+    /// `realesrgan-ncnn-vulkan` / `waifu2x-ncnn-vulkan` using user-configured overrides,
+    /// environment variables, `PATH`, and standard platform locations.
     pub fn discover(
         explicit_ffmpeg: Option<&Path>,
         explicit_ffprobe: Option<&Path>,
     ) -> Result<Self, PlatformError> {
-        let ffmpeg_path = resolve_binary("ffmpeg", "CUTDUB_FFMPEG", explicit_ffmpeg)
-            .ok_or(PlatformError::FfmpegNotFound)?;
-        let ffprobe_path = resolve_binary("ffprobe", "CUTDUB_FFPROBE", explicit_ffprobe)
-            .ok_or(PlatformError::FfprobeNotFound)?;
+        Self::discover_all(explicit_ffmpeg, explicit_ffprobe, None, None, None)
+    }
+
+    /// Same as [`Self::discover`], also accepting an explicit path override for `rife-ncnn-vulkan`.
+    pub fn discover_with_rife(
+        explicit_ffmpeg: Option<&Path>,
+        explicit_ffprobe: Option<&Path>,
+        explicit_rife: Option<&Path>,
+    ) -> Result<Self, PlatformError> {
+        Self::discover_all(explicit_ffmpeg, explicit_ffprobe, explicit_rife, None, None)
+    }
+
+    /// Same as [`Self::discover`], also accepting explicit path overrides for `rife-ncnn-vulkan`,
+    /// `realesrgan-ncnn-vulkan`, and `waifu2x-ncnn-vulkan`.
+    pub fn discover_all(
+        explicit_ffmpeg: Option<&Path>,
+        explicit_ffprobe: Option<&Path>,
+        explicit_rife: Option<&Path>,
+        explicit_realesrgan: Option<&Path>,
+        explicit_waifu2x: Option<&Path>,
+    ) -> Result<Self, PlatformError> {
+        let paths = AppPaths::resolve();
+        let managed_ffmpeg = paths.managed_ffmpeg_dir();
+        let managed_rife = paths.managed_rife_dir();
+        let managed_realesrgan = paths.managed_realesrgan_dir();
+        let managed_waifu2x = paths.managed_waifu2x_dir();
+
+        let ffmpeg_path = resolve_binary(
+            "ffmpeg",
+            "CUTDUB_FFMPEG",
+            explicit_ffmpeg,
+            Some(&managed_ffmpeg),
+        )
+        .ok_or(PlatformError::FfmpegNotFound)?;
+        let ffprobe_path = resolve_binary(
+            "ffprobe",
+            "CUTDUB_FFPROBE",
+            explicit_ffprobe,
+            Some(&managed_ffmpeg),
+        )
+        .ok_or(PlatformError::FfprobeNotFound)?;
 
         let ffmpeg_version = query_version(&ffmpeg_path)?;
         let ffprobe_version = query_version(&ffprobe_path)?;
 
-        let mut vvencapp_path = resolve_binary("vvencapp", "CUTDUB_VVENCAPP", None);
+        let mut vvencapp_path = resolve_binary("vvencapp", "CUTDUB_VVENCAPP", None, None);
         if vvencapp_path.is_none() {
             if let Some(parent) = ffmpeg_path.parent() {
                 let sibling = parent.join(binary_executable_name("vvencapp"));
@@ -75,10 +140,81 @@ impl FfmpegBinaries {
             vvencapp_path = None;
         }
 
+        let mut rife_path = resolve_binary(
+            "rife-ncnn-vulkan",
+            "CUTDUB_RIFE",
+            explicit_rife,
+            Some(&managed_rife),
+        );
+        if rife_path.is_none() {
+            if let Some(parent) = ffmpeg_path.parent() {
+                let sibling = parent.join(binary_executable_name("rife-ncnn-vulkan"));
+                if is_executable_file(&sibling) {
+                    rife_path = Some(sibling);
+                }
+            }
+        }
+        let rife_version = rife_path.as_deref().and_then(probe_rife_binary);
+        if rife_version.is_none() {
+            rife_path = None;
+        }
+
+        let mut realesrgan_path = resolve_binary(
+            "realesrgan-ncnn-vulkan",
+            "CUTDUB_REALESRGAN",
+            explicit_realesrgan,
+            Some(&managed_realesrgan),
+        );
+        if realesrgan_path.is_none() {
+            if let Some(parent) = ffmpeg_path.parent() {
+                let sibling = parent.join(binary_executable_name("realesrgan-ncnn-vulkan"));
+                if is_executable_file(&sibling) {
+                    realesrgan_path = Some(sibling);
+                }
+            }
+        }
+        let realesrgan_version = realesrgan_path
+            .as_deref()
+            .and_then(probe_realesrgan_binary);
+        if realesrgan_version.is_none() {
+            realesrgan_path = None;
+        }
+
+        let mut waifu2x_path = resolve_binary(
+            "waifu2x-ncnn-vulkan",
+            "CUTDUB_WAIFU2X",
+            explicit_waifu2x,
+            Some(&managed_waifu2x),
+        );
+        if waifu2x_path.is_none() {
+            if let Some(parent) = ffmpeg_path.parent() {
+                let sibling = parent.join(binary_executable_name("waifu2x-ncnn-vulkan"));
+                if is_executable_file(&sibling) {
+                    waifu2x_path = Some(sibling);
+                }
+            }
+        }
+        let waifu2x_version = waifu2x_path.as_deref().and_then(probe_waifu2x_binary);
+        if waifu2x_version.is_none() {
+            waifu2x_path = None;
+        }
+
+        let lama_model_path = resolve_managed_onnx_model(&paths, LAMA_MODEL_FILENAME);
+        let zero_dce_model_path = resolve_managed_onnx_model(&paths, ZERO_DCE_MODEL_FILENAME);
+        let ddcolor_model_path = resolve_managed_onnx_model(&paths, DDCOLOR_MODEL_FILENAME);
+        let nafnet_model_path = resolve_managed_onnx_model(&paths, NAFNET_MODEL_FILENAME);
+
         info!(
             ffmpeg = %ffmpeg_path.display(),
             ffprobe = %ffprobe_path.display(),
             vvencapp = ?vvencapp_path,
+            rife = ?rife_path,
+            realesrgan = ?realesrgan_path,
+            waifu2x = ?waifu2x_path,
+            lama_model = ?lama_model_path,
+            zero_dce_model = ?zero_dce_model_path,
+            ddcolor_model = ?ddcolor_model_path,
+            nafnet_model = ?nafnet_model_path,
             version = %ffmpeg_version,
             "Discovered FFmpeg toolchain"
         );
@@ -90,7 +226,89 @@ impl FfmpegBinaries {
             ffprobe_version,
             vvencapp_path,
             vvencapp_version,
+            rife_path,
+            rife_version,
+            realesrgan_path,
+            realesrgan_version,
+            waifu2x_path,
+            waifu2x_version,
+            lama_model_path,
+            zero_dce_model_path,
+            ddcolor_model_path,
+            nafnet_model_path,
         })
+    }
+}
+
+/// Probes `waifu2x-ncnn-vulkan -h`, accepting either zero or non-zero exit codes as long as
+/// the binary executes and prints usage text mentioning `waifu2x` or `usage`.
+pub(crate) fn probe_waifu2x_binary(binary_path: &Path) -> Option<String> {
+    let mut cmd = Command::new(binary_path);
+    cmd.arg("-h");
+    configure_background_command(&mut cmd);
+    let output = cmd.output().ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    let lower = combined.to_lowercase();
+    if lower.contains("waifu2x") || lower.contains("usage") {
+        let first_line = combined
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("waifu2x-ncnn-vulkan")
+            .trim()
+            .to_string();
+        Some(first_line)
+    } else {
+        None
+    }
+}
+
+/// Probes `realesrgan-ncnn-vulkan -h`, accepting either zero or non-zero exit codes as long as
+/// the binary executes and prints usage text mentioning `realesrgan` or `usage`.
+pub(crate) fn probe_realesrgan_binary(binary_path: &Path) -> Option<String> {
+    let mut cmd = Command::new(binary_path);
+    cmd.arg("-h");
+    configure_background_command(&mut cmd);
+    let output = cmd.output().ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    let lower = combined.to_lowercase();
+    if lower.contains("realesrgan") || lower.contains("usage") {
+        let first_line = combined
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("realesrgan-ncnn-vulkan")
+            .trim()
+            .to_string();
+        Some(first_line)
+    } else {
+        None
+    }
+}
+
+/// Probes `rife-ncnn-vulkan -h`, accepting either zero or non-zero exit codes as long as the
+/// binary executes and prints usage text mentioning `rife` or `usage`.
+pub(crate) fn probe_rife_binary(binary_path: &Path) -> Option<String> {
+    let mut cmd = Command::new(binary_path);
+    cmd.arg("-h");
+    configure_background_command(&mut cmd);
+    let output = cmd.output().ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    let lower = combined.to_lowercase();
+    if lower.contains("rife") || lower.contains("usage") {
+        let first_line = combined
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("rife-ncnn-vulkan")
+            .trim()
+            .to_string();
+        Some(first_line)
+    } else {
+        None
     }
 }
 
@@ -106,7 +324,9 @@ fn resolve_binary(
     base_name: &str,
     env_var: &str,
     explicit: Option<&Path>,
+    managed_dir: Option<&Path>,
 ) -> Option<PathBuf> {
+    // 1. Explicit user-configured override
     if let Some(p) = explicit {
         if is_executable_file(p) {
             return Some(p.to_path_buf());
@@ -114,6 +334,7 @@ fn resolve_binary(
         warn!(path = %p.display(), "Explicit binary path does not exist or is not a file");
     }
 
+    // 2. Environment variable override
     if let Ok(val) = env::var(env_var) {
         let p = PathBuf::from(val);
         if is_executable_file(&p) {
@@ -123,7 +344,27 @@ fn resolve_binary(
 
     let exe_name = binary_executable_name(base_name);
 
-    // Search PATH
+    // 3. CutDub managed tools directory (downloaded in-app)
+    if let Some(dir) = managed_dir {
+        let candidate = dir.join(&exe_name);
+        if is_executable_file(&candidate) {
+            debug!(candidate = %candidate.display(), "Found binary in managed tools directory");
+            return Some(candidate);
+        }
+    }
+
+    // 4. Sibling to current CutDub executable (supports portable/bundled layouts)
+    if let Ok(cur_exe) = env::current_exe() {
+        if let Some(exe_dir) = cur_exe.parent() {
+            let candidate = exe_dir.join(&exe_name);
+            if is_executable_file(&candidate) {
+                debug!(candidate = %candidate.display(), "Found binary next to CutDub executable");
+                return Some(candidate);
+            }
+        }
+    }
+
+    // 5. Search PATH
     if let Some(path_os) = env::var_os("PATH") {
         for dir in env::split_paths(&path_os) {
             let candidate = dir.join(&exe_name);
@@ -134,7 +375,7 @@ fn resolve_binary(
         }
     }
 
-    // Search common platform-specific fallback locations (important when launched as a GUI bundle on macOS/Linux/Windows)
+    // 6. Search common platform-specific fallback locations (important when launched as a GUI bundle)
     let fallback_dirs: &[&str] = if cfg!(target_os = "macos") {
         &[
             "/opt/homebrew/bin",
@@ -247,6 +488,82 @@ impl AppPaths {
         fs::create_dir_all(&self.cache_dir)?;
         Ok(())
     }
+
+    pub fn tools_dir(&self) -> PathBuf {
+        self.config_dir.join("tools")
+    }
+
+    pub fn managed_ffmpeg_dir(&self) -> PathBuf {
+        self.tools_dir().join("ffmpeg")
+    }
+
+    pub fn managed_rife_dir(&self) -> PathBuf {
+        self.tools_dir().join("rife")
+    }
+
+    pub fn managed_realesrgan_dir(&self) -> PathBuf {
+        self.tools_dir().join("realesrgan")
+    }
+
+    pub fn managed_waifu2x_dir(&self) -> PathBuf {
+        self.tools_dir().join("waifu2x")
+    }
+
+    pub fn managed_onnx_models_dir(&self) -> PathBuf {
+        self.tools_dir().join("models")
+    }
+}
+
+/// Checks whether a managed ONNX model file exists in CutDub's `tools/models/` directory
+/// with a non-trivial size (> 1024 bytes).
+pub fn resolve_managed_onnx_model(paths: &AppPaths, filename: &str) -> Option<PathBuf> {
+    let candidate = paths.managed_onnx_models_dir().join(filename);
+    let meta = fs::metadata(&candidate).ok()?;
+    if meta.is_file() && meta.len() > 1024 {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Controls automatic background AI preview rendering in the Output pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum AiPreviewMode {
+    Off,
+    #[default]
+    AutoFast,
+    AutoFull,
+}
+
+impl AiPreviewMode {
+    pub const ALL: [Self; 3] = [Self::AutoFast, Self::AutoFull, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::AutoFast => "Auto (Fast Proxy)",
+            Self::AutoFull => "Auto (Full Res)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::AutoFast => "Auto (Fast)",
+            Self::AutoFull => "Auto (Full)",
+        }
+    }
+
+    pub fn proxy_max_dim(self) -> Option<u32> {
+        match self {
+            Self::AutoFast => Some(768),
+            Self::AutoFull | Self::Off => None,
+        }
+    }
 }
 
 /// Persistent user settings for CutDub.
@@ -254,6 +571,12 @@ impl AppPaths {
 pub struct AppSettings {
     pub custom_ffmpeg_path: Option<PathBuf>,
     pub custom_ffprobe_path: Option<PathBuf>,
+    #[serde(default)]
+    pub custom_rife_path: Option<PathBuf>,
+    #[serde(default)]
+    pub custom_realesrgan_path: Option<PathBuf>,
+    #[serde(default)]
+    pub custom_waifu2x_path: Option<PathBuf>,
     pub frame_cache_capacity: usize,
     pub prefer_hardware_decode: bool,
     #[serde(default)]
@@ -262,6 +585,16 @@ pub struct AppSettings {
     #[serde(default)]
     pub recent_projects: Vec<PathBuf>,
     pub max_recent_files: usize,
+    #[serde(default = "default_true")]
+    pub auto_check_tool_updates: bool,
+    #[serde(default = "default_true")]
+    pub auto_update_managed_tools: bool,
+    #[serde(default)]
+    pub last_tool_update_check_unix: u64,
+    #[serde(default = "default_true")]
+    pub show_export_live_preview: bool,
+    #[serde(default)]
+    pub ai_preview_mode: AiPreviewMode,
 }
 
 impl Default for AppSettings {
@@ -269,12 +602,20 @@ impl Default for AppSettings {
         Self {
             custom_ffmpeg_path: None,
             custom_ffprobe_path: None,
+            custom_rife_path: None,
+            custom_realesrgan_path: None,
+            custom_waifu2x_path: None,
             frame_cache_capacity: 48,
             prefer_hardware_decode: true,
             last_video_encoder: None,
             recent_files: Vec::new(),
             recent_projects: Vec::new(),
             max_recent_files: 10,
+            auto_check_tool_updates: true,
+            auto_update_managed_tools: true,
+            last_tool_update_check_unix: 0,
+            show_export_live_preview: true,
+            ai_preview_mode: AiPreviewMode::AutoFast,
         }
     }
 }

@@ -19,6 +19,11 @@ mkdir -p "${BUNDLE_DIR}/Contents/Resources"
 
 cp "target/release/${BIN_NAME}" "${BUNDLE_DIR}/Contents/MacOS/${BIN_NAME}"
 chmod +x "${BUNDLE_DIR}/Contents/MacOS/${BIN_NAME}"
+for lib in target/release/*.dylib; do
+    if [ -f "${lib}" ]; then
+        cp "${lib}" "${BUNDLE_DIR}/Contents/MacOS/"
+    fi
+done
 cp assets/icons/CutDub.icns "${BUNDLE_DIR}/Contents/Resources/CutDub.icns"
 
 cat > "${BUNDLE_DIR}/Contents/Info.plist" <<EOF

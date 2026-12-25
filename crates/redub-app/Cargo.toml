@@ -27,3 +27,6 @@ redub-export.workspace = true
 
 [build-dependencies]
 winresource = "0.1.34"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = { version = "0.17", default-features = false }

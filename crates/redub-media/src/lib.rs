@@ -1331,7 +1331,16 @@ impl FfmpegProcessDecoder {
 
         if use_hwaccel && self.hwaccel_backend != "none" {
             cmd.args(["-hwaccel", &self.hwaccel_backend]);
+        } else {
+            // Match the export crate's decoder configuration: multi-threaded
+            // frame+slice decoding on software paths.
+            cmd.args(["-threads", "0", "-thread_type", "frame+slice"]);
         }
+
+        // Cap demuxer probing on every seek-spawn. The exact timing/keyframe table is
+        // already built by the probe pass, so deep re-analysis here is pure latency
+        // (a concern especially for cloud-backed storage such as Google Drive).
+        cmd.args(["-analyzeduration", "0", "-probesize", "1000000"]);
 
         // Single-stage frame-accurate input seek: FFmpeg seeks the demuxer to the container's
         // actual preceding keyframe and decodes forward internally to the exact timestamp.
@@ -1388,22 +1397,20 @@ impl FfmpegProcessDecoder {
     ) -> Result<DecodedFrame, MediaError> {
         let total = clip.timing.total_frames().max(1);
         let clamped = source_frame.min(total - 1);
-        let kf_frame = clip.timing.keyframe_at_or_before(clamped);
-        let kf_pts = clip.timing.frame_to_timestamp(kf_frame);
         let target_pts = clip.timing.frame_to_timestamp(clamped);
-        let fine_offset_secs = ((target_pts.0 - kf_pts.0 - 1_000).max(0)) as f64 / 1_000_000.0;
 
         let mut cmd = Command::new(&self.binaries.ffmpeg_path);
         configure_background_command(&mut cmd);
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-        if kf_pts.0 > 0 {
+        // Single-stage input seek directly to the target timestamp: FFmpeg positions the
+        // demuxer at the preceding keyframe and decodes forward internally, so the
+        // filtergraph only runs on the frames we actually keep (a second output-side
+        // `-ss` would re-run it on every discarded frame).
+        if target_pts.0 > 0 {
             cmd.arg("-ss")
-                .arg(format!("{:.6}", kf_pts.as_seconds_f64()));
+                .arg(format!("{:.6}", target_pts.as_seconds_f64()));
         }
         cmd.arg("-i").arg(&clip.path);
-        if fine_offset_secs > 0.001 {
-            cmd.arg("-ss").arg(format!("{fine_offset_secs:.6}"));
-        }
         cmd.args([
             "-map",
             &format!("0:{}", clip.video_stream_index),
@@ -1472,7 +1479,13 @@ impl FfmpegProcessDecoder {
 
         if use_hwaccel && self.hwaccel_backend != "none" {
             cmd.args(["-hwaccel", &self.hwaccel_backend]);
+        } else {
+            cmd.args(["-threads", "0", "-thread_type", "frame+slice"]);
         }
+
+        // Cap demuxer probing on every seek-spawn; the exact timing table is
+        // already built by the probe pass.
+        cmd.args(["-analyzeduration", "0", "-probesize", "1000000"]);
 
         if target_pts.0 > 0 {
             cmd.arg("-ss")

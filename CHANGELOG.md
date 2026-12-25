@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.0
+
+- Fixed **DeLogo** native-to-preview coordinate scaling (for both standard CPU and AI LaMa previews) and switched LaMa AI Inpainting on macOS to exact FP32 CPU execution to eliminate CoreML FP16 FFT dark-box collapse and context leaks.
+- Added **Automatic Warm AI Filter Preview** across all 6 AI video filters (LaMa Inpaint, Zero-DCE++ Low-Light, DDColor Colorization, NAFNet Deblur, Waifu2x Denoise, and Real-ESRGAN Super Resolution):
+  - Persistent warm background worker keeps loaded ONNX sessions cached in memory with latest-wins coalescing and a 250 ms pause/scrub debounce.
+  - Fast `768px` proxy inference mode (`AI Preview: Auto (Fast) | Auto (Full) | Off` in the preview toolbar when any AI filter is active), defaulting to `Auto (Fast)`.
+  - 24-frame LRU preview cache plus real-time 60 fps strength-slider blending against cached 100%-AI output for single-op Low-Light, Colorization, and Deblur.
+  - Live `OUTPUT (AI PREVIEWING...)` / `OUTPUT (AI · Proxy ...)` / `OUTPUT (AI · Full Res)` status badges in Dual View and Output View.
+- Added unified in-process **ONNX Runtime AI Video Filter Engine** (`ort` with CoreML on macOS, DirectML on Windows, CPU fallback on Linux) plus one-click managed model downloads in each filter card and **Tools -> FFmpeg Toolchain**:
+  - **DeLogo -> AI Inpainting (`LaMa`)**: smart context-cropped 512×512 reconstruction with feathered paste-back that keeps pixels outside the logo region full-resolution.
+  - **Colour & White Balance -> AI Low-Light Recovery (`Zero-DCE++`, ~52 KB) & AI B&W Colorization (`DDColor`, ~129 MB)**: full-resolution CIE-Lab `L` preservation with upscaled predicted chroma, adjustable strength sliders, and composable manual FFmpeg grading.
+  - **Sharpen -> AI Deblur (`NAFNet`, ~88 MB)**: tiled 512×512 overlapped motion-deblurring for arbitrary resolutions (480p, 1080p, 4K) with adjustable strength.
+- Added **AI Voice Isolation (RNNoise - Built-in Neural)** inside the Export tab's audio filters powered by pure-Rust `nnnoiseless` (zero external download required, 48 kHz constant-memory streaming, adjustable isolation mix/strength slider).
+- Added a toggleable **Show live encoding preview in Output pane (~2 fps)** option on the Export tab (live-toggleable mid-export) that displays the throttled frame currently being encoded across standard FFmpeg, GPU Optical Flow, AI RIFE, AI Super Resolution, AI Denoise, and ONNX AI exports without blocking encoding or disturbing timeline scrubbing.
+- Added **AI Neural Denoising** directly inside the **Denoise** filter powered by `waifu2x-ncnn-vulkan` (`models-cunet` native 1× compression cleanup and `models-upconv_7_photo` live-action/photo 2× denoise, strength levels `0–3`), including one-click cross-platform download & daily auto-updates, single-frame Dual View / Split Wipe live preview, chunked `image2pipe` export, and seamless multi-stage stacking with AI Super Resolution and GPU Optical Flow / AI RIFE.
+- Added **AI Super Resolution** directly inside the **Resize / Scale** filter powered by `realesrgan-ncnn-vulkan` (`realesrgan-x4plus` Live-Action/Photo, `realesr-animevideov3` Fast 2×/3×/4×, and `realesrgan-x4plus-anime`), including one-click cross-platform download & daily auto-updates, single-frame Dual View / Split Wipe live preview, chunked `image2pipe` export, and seamless chaining with GPU Optical Flow / AI RIFE frame generation.
+- Added **AI Smooth Slow Motion** & selective **Speed-Ramp** support to **Video → Frame Rate, Slow Motion & AI Frame Gen… (`Cmd/Ctrl+R`)** with `0.5× / 0.25× / 0.125×` quick presets, arbitrary speed multiplier, automatic AI RIFE / GPU Optical Flow selection, mute-audio option (keeping concat stream compatibility on selection speed-ramps), and active `[Mark In .. Mark Out]` range-only slow motion.
+- macOS: menus now live in the native system menu bar.
+- Added **Video → Frame Rate & Frame Generation… (`Cmd/Ctrl+R`)** with VirtualDub-style Assume FPS, Match Audio Duration, Decimate by N, Change FPS, audio tempo sync (`atempo`), Frame Blending, FFmpeg Optical Flow (`minterpolate` Balanced & Ultra), built-in GPU Compute Optical Flow Frame Generation (`wgpu` Metal/Vulkan/DX12) with selectable `Auto / Fast / Balanced / High / Ultra` quality presets and one-time GPU probe, and optional AI RIFE GPU (`rife-ncnn-vulkan`) support.
+- Added cross-platform one-click in-app automatic download, daily version checking, and optional background auto-updating for CutDub-managed **FFmpeg + ffprobe** and **RIFE AI GPU (`rife-ncnn-vulkan` + `rife-v4.6`)** tools (system installs are never overwritten), plus automatic `-u` UHD mode and chunked `image2pipe` streaming for 4K RIFE exports.
+- Pressing `Delete` / `Backspace` (or using **Edit → Delete Current Frame** / timeline delete button) now deletes the single frame at the playhead when no range is selected, matching VirtualDub behavior.
+
 ## 0.1.1
 
 - Smoother forward frame stepping with a persistent decoder and bounded rolling buffer.

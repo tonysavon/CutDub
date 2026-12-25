@@ -323,6 +323,11 @@ impl PreviewEngine {
             .spawn(move || {
                 let mut active_stream: Option<ContinuousFrameStream> = None;
                 let mut stream_generation = 0;
+                // Per-(backend, codec) record of hwaccel attempts that failed to spawn,
+                // mirroring the filter-availability cache pattern: once a hardware
+                // backend proves unusable, stop paying the full spawn+open+probe cost
+                // of retrying it on every seek.
+                let mut hwaccel_fallbacks: HashMap<(String, String), ()> = HashMap::new();
 
                 loop {
                     if stream_generation != worker_generation.load(Ordering::SeqCst) {
@@ -345,16 +350,28 @@ impl PreviewEngine {
                             head_shared.store(job.start_frame, Ordering::SeqCst);
                             active_shared.store(true, Ordering::SeqCst);
 
-                            let spawned = if decoder.prefer_hwaccel {
-                                decoder
-                                    .spawn_stream(
-                                        Arc::clone(&job.clip),
-                                        job.start_frame,
-                                        None,
-                                        job.max_dimension,
-                                        true,
-                                    )
-                                    .or_else(|_| {
+                            let hwaccel_key = (
+                                decoder.hwaccel_backend.clone(),
+                                job.clip.video_codec.clone(),
+                            );
+                            let spawned = if decoder.prefer_hwaccel
+                                && !hwaccel_fallbacks.contains_key(&hwaccel_key)
+                            {
+                                match decoder.spawn_stream(
+                                    Arc::clone(&job.clip),
+                                    job.start_frame,
+                                    None,
+                                    job.max_dimension,
+                                    true,
+                                ) {
+                                    Ok(stream) => Ok(stream),
+                                    Err(err) => {
+                                        debug!(
+                                            error = %err,
+                                            backend = %decoder.hwaccel_backend,
+                                            "Hardware decode spawn failed, falling back to software"
+                                        );
+                                        hwaccel_fallbacks.insert(hwaccel_key, ());
                                         decoder.spawn_stream(
                                             Arc::clone(&job.clip),
                                             job.start_frame,
@@ -362,7 +379,8 @@ impl PreviewEngine {
                                             job.max_dimension,
                                             false,
                                         )
-                                    })
+                                    }
+                                }
                             } else {
                                 decoder.spawn_stream(
                                     Arc::clone(&job.clip),
@@ -1021,6 +1039,16 @@ mod tests {
             ffprobe_version: String::new(),
             vvencapp_path: None,
             vvencapp_version: None,
+            rife_path: None,
+            rife_version: None,
+            realesrgan_path: None,
+            realesrgan_version: None,
+            waifu2x_path: None,
+            waifu2x_version: None,
+            lama_model_path: None,
+            zero_dce_model_path: None,
+            ddcolor_model_path: None,
+            nafnet_model_path: None,
         };
         PreviewEngine::new(FfmpegProcessDecoder::new(binaries, false), 96)
     }
