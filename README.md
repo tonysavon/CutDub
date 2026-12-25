@@ -20,20 +20,19 @@ Unlike heavy non-linear editing suites (Premiere Pro, DaVinci Resolve), CutDub i
 
 ---
 
-## Downloads (v0.1.1)
+## Downloads
 
-Pre-built standalone releases are available on the [**GitHub Releases page**](https://github.com/tonysavon/CutDub/releases/tag/v0.1.1):
+Pre-built standalone binaries for the latest version are available on the [**Latest GitHub Release**](https://github.com/tonysavon/CutDub/releases/latest):
 
-| Platform | Architecture | Package |
+| Platform | Architecture | Download |
 | :--- | :--- | :--- |
-| **macOS** | Apple Silicon (`arm64`) | [**`CutDub-0.1.1-macos-arm64.tar.gz`**](https://github.com/tonysavon/CutDub/releases/download/v0.1.1/CutDub-0.1.1-macos-arm64.tar.gz) |
-| **macOS** | Intel (`x86_64`) | [**`CutDub-0.1.1-macos-x86_64.tar.gz`**](https://github.com/tonysavon/CutDub/releases/download/v0.1.1/CutDub-0.1.1-macos-x86_64.tar.gz) |
-| **Windows** | 64-bit (`x86_64`) | [**`CutDub-0.1.1-windows-x86_64.zip`**](https://github.com/tonysavon/CutDub/releases/download/v0.1.1/CutDub-0.1.1-windows-x86_64.zip) |
-| **Linux** | 64-bit (`x86_64`) | [**`CutDub-0.1.1-linux-x86_64.tar.gz`**](https://github.com/tonysavon/CutDub/releases/download/v0.1.1/CutDub-0.1.1-linux-x86_64.tar.gz) |
+| **macOS** | Apple Silicon (`arm64`) | [**Latest macOS Release**](https://github.com/tonysavon/CutDub/releases/latest) |
+| **Windows** | 64-bit (`x86_64`) | [**Latest Windows Release**](https://github.com/tonysavon/CutDub/releases/latest) |
+| **Linux** | 64-bit (`x86_64`) | [**Latest Linux Release**](https://github.com/tonysavon/CutDub/releases/latest) |
 
 > [!NOTE]
-> - CutDub requires **FFmpeg** and **ffprobe** installed on your system or in your `PATH`.
-> - Checksum verification hashes are provided in [`SHA256SUMS.txt`](https://github.com/tonysavon/CutDub/releases/download/v0.1.1/SHA256SUMS.txt).
+> - CutDub uses **FFmpeg** and **ffprobe** (detected from your system `PATH` or downloaded automatically on first launch).
+> - Checksum verification hashes are provided in [`SHA256SUMS.txt`](https://github.com/tonysavon/CutDub/releases/latest/download/SHA256SUMS.txt).
 > - On macOS, release builds use an ad-hoc signature and are not notarized. After verifying the download, you may need to remove its quarantine flag:
 >   ```bash
 >   xattr -cr /path/to/CutDub.app
@@ -141,7 +140,7 @@ RUST_LOG=redub_app=debug cargo run --release --bin cutdub
 1. **Rust stable toolchain** (stable, via [rustup](https://rustup.rs/))
 2. **FFmpeg & ffprobe** (`ffmpeg` and `ffprobe` in `PATH` or configured via `CUTDUB_FFMPEG` / `CUTDUB_FFPROBE`)
 
-### macOS (Apple Silicon & Intel)
+### macOS (Apple Silicon)
 
 ```bash
 # Install FFmpeg via Homebrew
@@ -215,15 +214,15 @@ To produce standalone release bundles:
 
 - **macOS (`CutDub.app` bundle + `.tar.gz`):**
   ```bash
-  ./scripts/package-macos.sh 0.1.1
+  ./scripts/package-macos.sh 0.2.0
   ```
 - **Linux (`.desktop` + portable `.tar.gz`):**
   ```bash
-  ./scripts/package-linux.sh 0.1.1
+  ./scripts/package-linux.sh 0.2.0
   ```
 - **Windows (portable `.zip`):**
   ```powershell
-  powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Version 0.1.1
+  powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1 -Version 0.2.0
   ```
 
 Output archives are created in `releases/<version>/`.
