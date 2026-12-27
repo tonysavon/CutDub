@@ -4361,6 +4361,7 @@ fn execute_single_segment_task(
                 total_duration,
                 base_completed,
                 cancel_flag,
+                preview_enabled,
                 tx,
             );
         }
@@ -7237,6 +7238,7 @@ fn run_external_vvenc_segment_export(
     total_duration: TimestampUs,
     base_completed: TimestampUs,
     cancel_flag: &Arc<AtomicBool>,
+    preview_enabled: &Arc<AtomicBool>,
     tx: &mpsc::Sender<ExportEvent>,
 ) -> Result<(), ExportError> {
     let src = project
@@ -7315,7 +7317,7 @@ fn run_external_vvenc_segment_export(
         "pipe:1",
     ]);
     dec_cmd.stdout(Stdio::piped());
-    dec_cmd.stderr(Stdio::piped());
+    dec_cmd.stderr(Stdio::null());
 
     let mut dec_child = dec_cmd.spawn()?;
     let dec_stdout = dec_child
@@ -7367,15 +7369,38 @@ fn run_external_vvenc_segment_export(
             "-o",
         ])
         .arg(&raw_vvc_path)
-        .stdin(Stdio::from(dec_stdout))
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let mut enc_child = enc_cmd.spawn()?;
+    let enc_stdin = enc_child
+        .stdin
+        .take()
+        .ok_or_else(|| ExportError::FfmpegFailed("Missing vvencapp stdin pipe".into()))?;
     let enc_stdout = enc_child
         .stdout
         .take()
         .ok_or_else(|| ExportError::FfmpegFailed("Missing vvencapp stdout pipe".into()))?;
+
+    let preview_flag = Arc::clone(preview_enabled);
+    let cancel_for_tee = Arc::clone(cancel_flag);
+    let tx_for_tee = tx.clone();
+    let tee_w = final_w as usize;
+    let tee_h = final_h as usize;
+    let tee_thread = thread::spawn(move || {
+        tee_raw_yuv420_with_live_preview(
+            dec_stdout,
+            enc_stdin,
+            tee_w,
+            tee_h,
+            fps_f64,
+            base_completed,
+            &preview_flag,
+            &cancel_for_tee,
+            &tx_for_tee,
+        );
+    });
 
     let start_instant = std::time::Instant::now();
     let reader = BufReader::new(enc_stdout);
@@ -7388,6 +7413,7 @@ fn run_external_vvenc_segment_export(
             let _ = dec_child.kill();
             let _ = enc_child.wait();
             let _ = dec_child.wait();
+            let _ = tee_thread.join();
             return Err(ExportError::Cancelled);
         }
         let Ok(line) = line_res else { break };
@@ -7423,6 +7449,7 @@ fn run_external_vvenc_segment_export(
 
     let enc_status = enc_child.wait()?;
     let _ = dec_child.wait();
+    let _ = tee_thread.join();
     if !enc_status.success() {
         return Err(ExportError::FfmpegFailed(format!(
             "vvencapp H.266/VVC encode failed: {}",
@@ -7516,6 +7543,73 @@ fn run_external_vvenc_segment_export(
     }
 
     Ok(())
+}
+
+/// Forwards a raw `yuv420p` stream verbatim from `reader` to `writer` while optionally emitting
+/// throttled (~2 fps) RGBA preview frames when `preview_enabled` is true.
+#[allow(clippy::too_many_arguments)]
+fn tee_raw_yuv420_with_live_preview<R: Read, W: Write>(
+    reader: R,
+    mut writer: W,
+    width: usize,
+    height: usize,
+    out_fps: f64,
+    base_completed: TimestampUs,
+    preview_enabled: &Arc<AtomicBool>,
+    cancel_flag: &Arc<AtomicBool>,
+    tx: &mpsc::Sender<ExportEvent>,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let uv_w = width / 2;
+    let uv_h = height / 2;
+    let frame_bytes = width * height + 2 * uv_w * uv_h;
+    let mut br = BufReader::with_capacity(256 * 1024, reader);
+    let mut frame_buf = vec![0u8; frame_bytes];
+    let mut frame_idx = 0u64;
+    let mut last_preview = Instant::now() - Duration::from_secs(1);
+
+    loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            break;
+        }
+        if br.read_exact(&mut frame_buf).is_err() {
+            break;
+        }
+        if writer.write_all(&frame_buf).is_err() {
+            break;
+        }
+        if preview_enabled.load(Ordering::Relaxed)
+            && uv_w > 0
+            && uv_h > 0
+            && last_preview.elapsed() >= Duration::from_millis(500)
+        {
+            let (pw, ph, rgba) = y4m_frame_to_preview_rgba(
+                &frame_buf,
+                width,
+                height,
+                uv_w,
+                uv_h,
+                2,
+                2,
+                1,
+                960,
+            );
+            let encoded_time = TimestampUs(
+                base_completed.0 + ((frame_idx as f64 / out_fps.max(0.1)) * 1_000_000.0).round() as i64,
+            );
+            let _ = tx.send(ExportEvent::PreviewFrame {
+                width: pw,
+                height: ph,
+                rgba,
+                encoded_time,
+            });
+            last_preview = Instant::now();
+        }
+        frame_idx += 1;
+    }
+    let _ = writer.flush();
 }
 
 /// Executes an AV2 encode by piping FFmpeg-decoded Y4M (`yuv4mpegpipe`) directly into
@@ -9664,5 +9758,53 @@ mod tests {
         assert_eq!(av2.settings.container, ContainerFormat::Ivf);
         assert!(av2.available_with(&capabilities(&[])).is_none());
         assert!(av2.available_with(&capabilities(&["svtav2"])).is_some());
+    }
+
+    #[test]
+    fn test_tee_raw_yuv420_with_live_preview_forwarding_and_toggle() {
+        let (w, h) = (16usize, 16usize);
+        let frame_bytes = w * h + 2 * (w / 2) * (h / 2);
+        let input: Vec<u8> = (0..(frame_bytes * 2)).map(|i| (i % 251) as u8).collect();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // Preview enabled: emits preview frame and forwards all bytes verbatim
+        let mut out_on = Vec::new();
+        let (tx_on, rx_on) = mpsc::channel();
+        let enabled = Arc::new(AtomicBool::new(true));
+        tee_raw_yuv420_with_live_preview(
+            std::io::Cursor::new(&input),
+            &mut out_on,
+            w,
+            h,
+            30.0,
+            TimestampUs::ZERO,
+            &enabled,
+            &cancel,
+            &tx_on,
+        );
+        assert_eq!(out_on, input);
+        let previews_on = rx_on
+            .try_iter()
+            .filter(|ev| matches!(ev, ExportEvent::PreviewFrame { width: 16, height: 16, .. }))
+            .count();
+        assert_eq!(previews_on, 1);
+
+        // Preview disabled: emits no preview frames and forwards all bytes verbatim
+        let mut out_off = Vec::new();
+        let (tx_off, rx_off) = mpsc::channel();
+        let disabled = Arc::new(AtomicBool::new(false));
+        tee_raw_yuv420_with_live_preview(
+            std::io::Cursor::new(&input),
+            &mut out_off,
+            w,
+            h,
+            30.0,
+            TimestampUs::ZERO,
+            &disabled,
+            &cancel,
+            &tx_off,
+        );
+        assert_eq!(out_off, input);
+        assert_eq!(rx_off.try_iter().count(), 0);
     }
 }
