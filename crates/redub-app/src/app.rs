@@ -739,7 +739,9 @@ impl CutDubApp {
         self.toolchain_error = discovery.as_ref().err().map(ToString::to_string);
         if let Ok(bins) = discovery {
             let caps = MediaCapabilities::detect(&bins);
-            if self.preview_engine.is_none() {
+            let was_missing_engine = self.preview_engine.is_none();
+            let binaries_changed = self.binaries.as_ref() != Some(&bins);
+            if was_missing_engine || binaries_changed {
                 let decoder = FfmpegProcessDecoder::new(
                     bins.clone(),
                     self.settings.prefer_hardware_decode,
@@ -748,18 +750,22 @@ impl CutDubApp {
                     decoder,
                     self.settings.frame_cache_capacity,
                 ));
-                self.export_settings.use_hwaccel_decode =
-                    !caps.hwaccels.is_empty() && self.settings.prefer_hardware_decode;
-                if let Some(saved_enc) = self
-                    .settings
-                    .last_video_encoder
-                    .as_deref()
-                    .filter(|enc| caps.has_encoder(enc))
-                {
-                    self.export_settings
-                        .apply_recommended_defaults_for_encoder(saved_enc);
-                } else if let Some(first_enc) = caps.preferred_video_encoders().first() {
-                    self.export_settings.video_encoder = first_enc.name.clone();
+                self.displayed_frame_key = None;
+                self.pending_preview = None;
+                if was_missing_engine {
+                    self.export_settings.use_hwaccel_decode =
+                        !caps.hwaccels.is_empty() && self.settings.prefer_hardware_decode;
+                    if let Some(saved_enc) = self
+                        .settings
+                        .last_video_encoder
+                        .as_deref()
+                        .filter(|enc| caps.has_encoder(enc))
+                    {
+                        self.export_settings
+                            .apply_recommended_defaults_for_encoder(saved_enc);
+                    } else if let Some(first_enc) = caps.preferred_video_encoders().first() {
+                        self.export_settings.video_encoder = first_enc.name.clone();
+                    }
                 }
             }
             self.capabilities = caps;
