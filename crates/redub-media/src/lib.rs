@@ -92,6 +92,8 @@ pub const PREFERRED_VIDEO_ENCODERS: &[&str] = &[
     "hevc_vaapi",
     // H.266 / VVC
     "libvvenc",
+    // AV2
+    "svtav2",
     // AV1
     "libsvtav1",
     "libaom-av1",
@@ -310,6 +312,27 @@ impl MediaCapabilities {
             caps.encoder_names.insert("libvvenc".to_string());
             caps.video_encoders.push(EncoderInfo {
                 name: "libvvenc".to_string(),
+                description: desc,
+                is_video: true,
+                is_hardware: false,
+            });
+        }
+
+        // 3b. Detect external AOMedia SVT-AV2 (AV2) encoder if installed
+        if binaries
+            .svtav2_path
+            .as_deref()
+            .is_some_and(|path| redub_platform::probe_svtav2_binary(path).is_some())
+            && !caps.encoder_names.contains("svtav2")
+        {
+            let desc = binaries
+                .svtav2_version
+                .as_deref()
+                .map(|v| format!("AOMedia SVT-AV2 ({v})"))
+                .unwrap_or_else(|| "AOMedia SVT-AV2 Next-Gen AV2 Encoder".into());
+            caps.encoder_names.insert("svtav2".to_string());
+            caps.video_encoders.push(EncoderInfo {
+                name: "svtav2".to_string(),
                 description: desc,
                 is_video: true,
                 is_hardware: false,
@@ -1653,6 +1676,18 @@ mod tests {
         assert!(MediaCapabilities::detect(&bins).has_encoder("libvvenc"));
         bins.vvencapp_path = None;
         assert_eq!(MediaCapabilities::detect(&bins).has_encoder("libvvenc"), native_vvc);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_or_broken_external_svtav2_is_not_advertised() {
+        let mut bins = FfmpegBinaries::discover(None, None).expect("FFmpeg must be installed");
+        bins.svtav2_path = None;
+        assert!(!MediaCapabilities::detect(&bins).has_encoder("svtav2"));
+        bins.svtav2_path = Some("/bin/false".into());
+        assert!(!MediaCapabilities::detect(&bins).has_encoder("svtav2"));
+        bins.svtav2_path = Some("/bin/echo".into());
+        assert!(MediaCapabilities::detect(&bins).has_encoder("svtav2"));
     }
 
     #[test]

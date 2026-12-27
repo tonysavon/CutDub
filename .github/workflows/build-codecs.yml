@@ -1,0 +1,153 @@
+name: Build Managed Codec Plugins
+
+on:
+  workflow_dispatch:
+    inputs:
+      svtav2_ref:
+        description: SVT-AV2 git tag or ref
+        required: true
+        default: v0.1
+      vvenc_ref:
+        description: VVenC git tag or ref
+        required: true
+        default: v1.14.0
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            plat: macos-arm64
+          - os: ubuntu-24.04
+            plat: linux-x86_64
+          - os: windows-latest
+            plat: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build nasm build-essential zip
+
+      - name: Install build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install cmake ninja
+
+      - name: Install build dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install nasm -y --no-progress
+
+      - name: Build SVT-AV2 (AV2)
+        shell: bash
+        env:
+          SVTAV2_REF: ${{ inputs.svtav2_ref }}
+          PLAT: ${{ matrix.plat }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$SVTAV2_REF" https://github.com/AOMediaCodec/SVT-AV2.git svt-av2
+          mkdir -p out
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            cmake -S svt-av2 -B svt-av2/build -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=OFF -DBUILD_APPS=ON -DBUILD_TESTING=OFF -DSVT_AV2_LTO=OFF
+            cmake --build svt-av2/build --config Release --parallel
+            BIN="$(find svt-av2/Bin svt-av2/build -type f -name 'svtav2.exe' | head -n 1)"
+            test -n "$BIN"
+            "$BIN" --version
+            mkdir -p pkg-svtav2
+            cp "$BIN" pkg-svtav2/svtav2.exe
+            cp svt-av2/LICENSE.md pkg-svtav2/LICENSE.md
+            7z a -tzip "out/svtav2-${PLAT}.zip" ./pkg-svtav2/*
+          else
+            cmake -S svt-av2 -B svt-av2/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=OFF -DBUILD_APPS=ON -DBUILD_TESTING=OFF -DSVT_AV2_LTO=OFF
+            cmake --build svt-av2/build --parallel
+            BIN="$(find svt-av2/Bin svt-av2/build -type f -name 'svtav2' -perm -111 | head -n 1)"
+            test -n "$BIN"
+            "$BIN" --version
+            mkdir -p pkg-svtav2
+            cp "$BIN" pkg-svtav2/svtav2
+            chmod +x pkg-svtav2/svtav2
+            cp svt-av2/LICENSE.md pkg-svtav2/LICENSE.md
+            (cd pkg-svtav2 && zip -9 "../out/svtav2-${PLAT}.zip" svtav2 LICENSE.md)
+          fi
+
+      - name: Build VVenC (H.266/VVC)
+        shell: bash
+        env:
+          VVENC_REF: ${{ inputs.vvenc_ref }}
+          PLAT: ${{ matrix.plat }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$VVENC_REF" https://github.com/fraunhoferhhi/vvenc.git vvenc
+          mkdir -p out
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            cmake -S vvenc -B vvenc/build -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=OFF -DVVENC_ENABLE_LINK_TIME_OPT=OFF -DVVENC_INSTALL_FULLFEATURE_APP=OFF
+            cmake --build vvenc/build --config Release --target vvencapp --parallel
+            BIN="$(find vvenc/bin vvenc/build -type f -name 'vvencapp.exe' | head -n 1)"
+            test -n "$BIN"
+            "$BIN" --version
+            mkdir -p pkg-vvenc
+            cp "$BIN" pkg-vvenc/vvencapp.exe
+            cp vvenc/LICENSE.txt pkg-vvenc/LICENSE.txt
+            7z a -tzip "out/vvencapp-${PLAT}.zip" ./pkg-vvenc/*
+          else
+            cmake -S vvenc -B vvenc/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=OFF -DVVENC_ENABLE_LINK_TIME_OPT=OFF -DVVENC_INSTALL_FULLFEATURE_APP=OFF
+            cmake --build vvenc/build --target vvencapp --parallel
+            BIN="$(find vvenc/bin vvenc/build -type f -name 'vvencapp' -perm -111 | head -n 1)"
+            test -n "$BIN"
+            "$BIN" --version
+            mkdir -p pkg-vvenc
+            cp "$BIN" pkg-vvenc/vvencapp
+            chmod +x pkg-vvenc/vvencapp
+            cp vvenc/LICENSE.txt pkg-vvenc/LICENSE.txt
+            (cd pkg-vvenc && zip -9 "../out/vvencapp-${PLAT}.zip" vvencapp LICENSE.txt)
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: codecs-${{ matrix.plat }}
+          path: out/*.zip
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: codecs-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate manifest and publish codecs-latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SVTAV2_REF: ${{ inputs.svtav2_ref }}
+          VVENC_REF: ${{ inputs.vvenc_ref }}
+        run: |
+          set -euo pipefail
+          cd dist
+          cat > codecs-manifest.json <<EOF
+          {
+            "svtav2": { "version": "${SVTAV2_REF}" },
+            "vvenc": { "version": "${VVENC_REF}" }
+          }
+          EOF
+          ls -lh
+          if gh release view codecs-latest >/dev/null 2>&1; then
+            gh release upload codecs-latest *.zip codecs-manifest.json --clobber
+          else
+            gh release create codecs-latest *.zip codecs-manifest.json \
+              --title "CutDub Managed Codec Plugins" \
+              --notes "Prebuilt standalone SVT-AV2 (${SVTAV2_REF}) and VVenC (${VVENC_REF}) codec plugin binaries built automatically for CutDub's one-click downloader (macOS arm64, Linux x86_64, Windows x86_64)." \
+              --prerelease
+          fi

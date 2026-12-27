@@ -18,7 +18,8 @@ use zip::ZipArchive;
 
 use crate::{
     binary_executable_name, configure_background_command, probe_realesrgan_binary,
-    probe_rife_binary, probe_waifu2x_binary, query_version, AppPaths,
+    probe_rife_binary, probe_svtav2_binary, probe_waifu2x_binary, query_version,
+    query_version_flag, AppPaths,
 };
 
 const MANIFEST_FILE: &str = "installed.json";
@@ -28,9 +29,14 @@ pub const ZERO_DCE_MODEL_FILENAME: &str = "zero-dce-pp.onnx";
 pub const DDCOLOR_MODEL_FILENAME: &str = "ddcolor-tiny-fp16.onnx";
 pub const NAFNET_MODEL_FILENAME: &str = "deblurring_nafnet_2025may.onnx";
 
+const CODECS_RELEASE_BASE: &str =
+    "https://github.com/tonysavon/CutDub/releases/download/codecs-latest";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ManagedTool {
     Ffmpeg,
+    Vvenc,
+    SvtAv2,
     Rife,
     RealEsrgan,
     Waifu2x,
@@ -44,6 +50,8 @@ impl ManagedTool {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Ffmpeg => "FFmpeg + ffprobe",
+            Self::Vvenc => "VVenC H.266/VVC (vvencapp)",
+            Self::SvtAv2 => "SVT-AV2 (AV2 Encoder)",
             Self::Rife => "RIFE AI (rife-ncnn-vulkan)",
             Self::RealEsrgan => "Real-ESRGAN AI (realesrgan-ncnn-vulkan)",
             Self::Waifu2x => "Waifu2x AI Denoise (waifu2x-ncnn-vulkan)",
@@ -106,6 +114,8 @@ impl ManagedTool {
     pub fn install_dir(self, paths: &AppPaths) -> PathBuf {
         match self {
             Self::Ffmpeg => paths.managed_ffmpeg_dir(),
+            Self::Vvenc => paths.managed_vvenc_dir(),
+            Self::SvtAv2 => paths.managed_svtav2_dir(),
             Self::Rife => paths.managed_rife_dir(),
             Self::RealEsrgan => paths.managed_realesrgan_dir(),
             Self::Waifu2x => paths.managed_waifu2x_dir(),
@@ -122,6 +132,8 @@ impl ManagedTool {
                 dir.join(binary_executable_name("ffmpeg")).is_file()
                     && dir.join(binary_executable_name("ffprobe")).is_file()
             }
+            Self::Vvenc => dir.join(binary_executable_name("vvencapp")).is_file(),
+            Self::SvtAv2 => dir.join(binary_executable_name("svtav2")).is_file(),
             Self::Rife => dir
                 .join(binary_executable_name("rife-ncnn-vulkan"))
                 .is_file(),
@@ -466,6 +478,8 @@ pub fn start_tool_update_check(paths: AppPaths, tools: Vec<ManagedTool>) -> Tool
             }
             let remote = match tool {
                 ManagedTool::Ffmpeg => resolve_latest_ffmpeg(),
+                ManagedTool::Vvenc => resolve_latest_codec_plugin("vvenc", "vvencapp", "v1.14.0"),
+                ManagedTool::SvtAv2 => resolve_latest_codec_plugin("svtav2", "svtav2", "v0.1"),
                 ManagedTool::Rife => resolve_latest_rife(),
                 ManagedTool::RealEsrgan => resolve_latest_realesrgan(),
                 ManagedTool::Waifu2x => resolve_latest_waifu2x(),
@@ -544,6 +558,8 @@ pub fn start_tool_download(paths: AppPaths, tool: ManagedTool) -> ToolDownloadHa
     thread::spawn(move || {
         let res = match tool {
             ManagedTool::Ffmpeg => install_ffmpeg(&paths, &cancel_clone, &tx),
+            ManagedTool::Vvenc => install_codec_plugin(ManagedTool::Vvenc, &paths, &cancel_clone, &tx),
+            ManagedTool::SvtAv2 => install_codec_plugin(ManagedTool::SvtAv2, &paths, &cancel_clone, &tx),
             ManagedTool::Rife => install_rife(&paths, &cancel_clone, &tx),
             ManagedTool::RealEsrgan => install_realesrgan(&paths, &cancel_clone, &tx),
             ManagedTool::Waifu2x => install_waifu2x(&paths, &cancel_clone, &tx),
@@ -1618,6 +1634,116 @@ fn install_onnx_model(
     Ok(dest_path)
 }
 
+fn codec_platform_slug() -> Result<&'static str, String> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Ok("macos-arm64")
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Ok("linux-x86_64")
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Ok("windows-x86_64")
+    } else {
+        Err("Prebuilt CutDub codec plugin binaries are not available for this OS/architecture.".into())
+    }
+}
+
+fn parse_codecs_manifest_version(json_text: &str, tool_key: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(json_text).ok()?;
+    val.get(tool_key)?
+        .get("version")?
+        .as_str()
+        .map(str::to_string)
+}
+
+fn resolve_latest_codec_plugin(
+    tool_key: &str,
+    asset_prefix: &str,
+    fallback_version: &str,
+) -> Result<RemoteRelease, String> {
+    let slug = codec_platform_slug()?;
+    let manifest_url = format!("{CODECS_RELEASE_BASE}/codecs-manifest.json");
+    let version = query_agent()
+        .get(&manifest_url)
+        .header("User-Agent", "CutDub")
+        .call()
+        .ok()
+        .and_then(|r| r.into_body().read_to_string().ok())
+        .and_then(|body| parse_codecs_manifest_version(&body, tool_key))
+        .unwrap_or_else(|| fallback_version.to_string());
+    let primary_url = format!("{CODECS_RELEASE_BASE}/{asset_prefix}-{slug}.zip");
+    Ok(RemoteRelease {
+        version_id: version.clone(),
+        display_version: version,
+        primary_url,
+        secondary_url: None,
+    })
+}
+
+fn install_codec_plugin(
+    tool: ManagedTool,
+    paths: &AppPaths,
+    cancel_flag: &AtomicBool,
+    tx: &Sender<ToolDownloadEvent>,
+) -> Result<PathBuf, String> {
+    let (tool_key, asset_prefix, base_bin_name, fallback_ver) = match tool {
+        ManagedTool::Vvenc => ("vvenc", "vvencapp", "vvencapp", "v1.14.0"),
+        ManagedTool::SvtAv2 => ("svtav2", "svtav2", "svtav2", "v0.1"),
+        _ => return Err(format!("{} is not a codec plugin", tool.display_name())),
+    };
+    let rel = resolve_latest_codec_plugin(tool_key, asset_prefix, fallback_ver)?;
+    let bin_filename = binary_executable_name(base_bin_name);
+
+    let tmp = TempDir::new().map_err(|e| format!("Failed to create temp directory: {e}"))?;
+    let archive = tmp.path().join(format!("{asset_prefix}.zip"));
+    let stage = format!("Downloading {} ({})...", tool.display_name(), rel.display_version);
+    download_file_with_progress(&rel.primary_url, &archive, &stage, cancel_flag, tx)?;
+
+    let _ = tx.send(ToolDownloadEvent::Progress {
+        stage: format!("Extracting {}...", tool.display_name()),
+        downloaded_bytes: 0,
+        total_bytes: None,
+    });
+    let staging = tmp.path().join("staging");
+    extract_named_binaries_from_zip(&archive, &staging, &[&bin_filename])?;
+    clear_macos_quarantine(&staging);
+
+    let bin_path = staging.join(&bin_filename);
+    if !bin_path.is_file() {
+        return Err(format!("Downloaded archive did not contain '{bin_filename}'"));
+    }
+
+    let _ = tx.send(ToolDownloadEvent::Progress {
+        stage: format!("Verifying {}...", tool.display_name()),
+        downloaded_bytes: 0,
+        total_bytes: None,
+    });
+    let verified = match tool {
+        ManagedTool::Vvenc => query_version_flag(&bin_path, "--version").ok(),
+        ManagedTool::SvtAv2 => probe_svtav2_binary(&bin_path),
+        _ => None,
+    };
+    if verified.is_none() {
+        return Err(format!(
+            "Downloaded {} failed verification on this system.",
+            tool.display_name()
+        ));
+    }
+
+    write_installed_manifest(
+        &staging,
+        &InstalledToolManifest {
+            tool,
+            version_id: rel.version_id,
+            display_version: rel.display_version,
+            installed_at_unix: now_unix_secs(),
+        },
+    )?;
+
+    let target_dir = tool.install_dir(paths);
+    replace_dir_contents(&staging, &target_dir)?;
+    info!(dir = %target_dir.display(), tool = ?tool, "Installed managed codec plugin");
+    Ok(target_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1991,5 +2117,27 @@ mod tests {
         );
         assert!(!ManagedTool::DdColor.primary_binary_present(&paths));
         assert!(!ManagedTool::NafnetDeblur.primary_binary_present(&paths));
+    }
+
+    #[test]
+    fn codec_plugin_manifest_and_presence_helpers() {
+        let json = r#"{"svtav2":{"version":"v0.1"},"vvenc":{"version":"v1.14.0"}}"#;
+        assert_eq!(parse_codecs_manifest_version(json, "svtav2").as_deref(), Some("v0.1"));
+        assert_eq!(parse_codecs_manifest_version(json, "vvenc").as_deref(), Some("v1.14.0"));
+        assert_eq!(parse_codecs_manifest_version(json, "missing"), None);
+
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_dirs(tmp.path().join("cfg"), tmp.path().join("cache"));
+        let svt_dir = paths.managed_svtav2_dir();
+        let vvc_dir = paths.managed_vvenc_dir();
+        fs::create_dir_all(&svt_dir).unwrap();
+        fs::create_dir_all(&vvc_dir).unwrap();
+        assert!(!ManagedTool::SvtAv2.primary_binary_present(&paths));
+        assert!(!ManagedTool::Vvenc.primary_binary_present(&paths));
+
+        fs::write(svt_dir.join(binary_executable_name("svtav2")), b"bin").unwrap();
+        fs::write(vvc_dir.join(binary_executable_name("vvencapp")), b"bin").unwrap();
+        assert!(ManagedTool::SvtAv2.primary_binary_present(&paths));
+        assert!(ManagedTool::Vvenc.primary_binary_present(&paths));
     }
 }

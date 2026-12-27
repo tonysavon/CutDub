@@ -49,6 +49,10 @@ pub struct FfmpegBinaries {
     #[serde(default)]
     pub vvencapp_version: Option<String>,
     #[serde(default)]
+    pub svtav2_path: Option<PathBuf>,
+    #[serde(default)]
+    pub svtav2_version: Option<String>,
+    #[serde(default)]
     pub rife_path: Option<PathBuf>,
     #[serde(default)]
     pub rife_version: Option<String>,
@@ -101,6 +105,8 @@ impl FfmpegBinaries {
     ) -> Result<Self, PlatformError> {
         let paths = AppPaths::resolve();
         let managed_ffmpeg = paths.managed_ffmpeg_dir();
+        let managed_vvenc = paths.managed_vvenc_dir();
+        let managed_svtav2 = paths.managed_svtav2_dir();
         let managed_rife = paths.managed_rife_dir();
         let managed_realesrgan = paths.managed_realesrgan_dir();
         let managed_waifu2x = paths.managed_waifu2x_dir();
@@ -123,7 +129,8 @@ impl FfmpegBinaries {
         let ffmpeg_version = query_version(&ffmpeg_path)?;
         let ffprobe_version = query_version(&ffprobe_path)?;
 
-        let mut vvencapp_path = resolve_binary("vvencapp", "CUTDUB_VVENCAPP", None, None);
+        let mut vvencapp_path =
+            resolve_binary("vvencapp", "CUTDUB_VVENCAPP", None, Some(&managed_vvenc));
         if vvencapp_path.is_none() {
             if let Some(parent) = ffmpeg_path.parent() {
                 let sibling = parent.join(binary_executable_name("vvencapp"));
@@ -138,6 +145,21 @@ impl FfmpegBinaries {
         // A file on PATH can have missing shared libraries or be non-functional.
         if vvencapp_version.is_none() {
             vvencapp_path = None;
+        }
+
+        let mut svtav2_path =
+            resolve_binary("svtav2", "CUTDUB_SVTAV2", None, Some(&managed_svtav2));
+        if svtav2_path.is_none() {
+            if let Some(parent) = ffmpeg_path.parent() {
+                let sibling = parent.join(binary_executable_name("svtav2"));
+                if is_executable_file(&sibling) {
+                    svtav2_path = Some(sibling);
+                }
+            }
+        }
+        let svtav2_version = svtav2_path.as_deref().and_then(probe_svtav2_binary);
+        if svtav2_version.is_none() {
+            svtav2_path = None;
         }
 
         let mut rife_path = resolve_binary(
@@ -208,6 +230,7 @@ impl FfmpegBinaries {
             ffmpeg = %ffmpeg_path.display(),
             ffprobe = %ffprobe_path.display(),
             vvencapp = ?vvencapp_path,
+            svtav2 = ?svtav2_path,
             rife = ?rife_path,
             realesrgan = ?realesrgan_path,
             waifu2x = ?waifu2x_path,
@@ -226,6 +249,8 @@ impl FfmpegBinaries {
             ffprobe_version,
             vvencapp_path,
             vvencapp_version,
+            svtav2_path,
+            svtav2_version,
             rife_path,
             rife_version,
             realesrgan_path,
@@ -237,6 +262,27 @@ impl FfmpegBinaries {
             ddcolor_model_path,
             nafnet_model_path,
         })
+    }
+}
+
+/// Probes `svtav2 --version`, returning its first non-empty version line when executable.
+pub fn probe_svtav2_binary(binary_path: &Path) -> Option<String> {
+    let mut cmd = Command::new(binary_path);
+    cmd.arg("--version");
+    configure_background_command(&mut cmd);
+    let output = cmd.output().ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    let first_line = combined
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim().to_string())?;
+    let lower = combined.to_ascii_lowercase();
+    if output.status.success() || lower.contains("svt-av2") || lower.contains("svtav2") {
+        Some(first_line)
+    } else {
+        None
     }
 }
 
@@ -497,6 +543,14 @@ impl AppPaths {
         self.tools_dir().join("ffmpeg")
     }
 
+    pub fn managed_vvenc_dir(&self) -> PathBuf {
+        self.tools_dir().join("vvenc")
+    }
+
+    pub fn managed_svtav2_dir(&self) -> PathBuf {
+        self.tools_dir().join("svtav2")
+    }
+
     pub fn managed_rife_dir(&self) -> PathBuf {
         self.tools_dir().join("rife")
     }
@@ -577,6 +631,10 @@ pub struct AppSettings {
     pub custom_realesrgan_path: Option<PathBuf>,
     #[serde(default)]
     pub custom_waifu2x_path: Option<PathBuf>,
+    #[serde(default)]
+    pub custom_vvenc_path: Option<PathBuf>,
+    #[serde(default)]
+    pub custom_svtav2_path: Option<PathBuf>,
     pub frame_cache_capacity: usize,
     pub prefer_hardware_decode: bool,
     #[serde(default)]
@@ -605,6 +663,8 @@ impl Default for AppSettings {
             custom_rife_path: None,
             custom_realesrgan_path: None,
             custom_waifu2x_path: None,
+            custom_vvenc_path: None,
+            custom_svtav2_path: None,
             frame_cache_capacity: 48,
             prefer_hardware_decode: true,
             last_video_encoder: None,

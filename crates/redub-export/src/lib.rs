@@ -54,10 +54,18 @@ pub enum ContainerFormat {
     Mov,
     Avi,
     Webm,
+    Ivf,
 }
 
 impl ContainerFormat {
-    pub const ALL: [Self; 5] = [Self::Mp4, Self::Mkv, Self::Mov, Self::Avi, Self::Webm];
+    pub const ALL: [Self; 6] = [
+        Self::Mp4,
+        Self::Mkv,
+        Self::Mov,
+        Self::Avi,
+        Self::Webm,
+        Self::Ivf,
+    ];
 
     pub fn extension(self) -> &'static str {
         match self {
@@ -66,6 +74,7 @@ impl ContainerFormat {
             Self::Mov => "mov",
             Self::Avi => "avi",
             Self::Webm => "webm",
+            Self::Ivf => "ivf",
         }
     }
 
@@ -76,6 +85,7 @@ impl ContainerFormat {
             Self::Mov => "MOV (QuickTime)",
             Self::Avi => "AVI (Audio Video Interleave)",
             Self::Webm => "WebM",
+            Self::Ivf => "IVF (AV2 Bitstream)",
         }
     }
 }
@@ -1173,9 +1183,18 @@ impl ExportSettings {
         } else if new_encoder == "libvvenc" || new_encoder == "vvenc" || new_encoder == "vvencapp" {
             self.crf = 26;
             self.encoder_preset = "fast".to_string();
-            if self.container == ContainerFormat::Avi || self.container == ContainerFormat::Webm {
+            if self.container == ContainerFormat::Avi
+                || self.container == ContainerFormat::Webm
+                || self.container == ContainerFormat::Ivf
+            {
                 self.container = ContainerFormat::Mp4;
             }
+        } else if new_encoder == "svtav2" || new_encoder == "libsvtav2" || new_encoder == "av2" {
+            self.video_encoder = "svtav2".to_string();
+            self.crf = 35;
+            self.encoder_preset = "fast".to_string();
+            self.container = ContainerFormat::Ivf;
+            self.audio_processing_mode = AudioProcessingMode::NoAudio;
         } else if new_encoder == "libx264" {
             self.crf = 18;
             self.encoder_preset = "veryfast".to_string();
@@ -1330,6 +1349,18 @@ impl EncodingPreset {
                     video_encoder: "libvvenc".to_string(),
                     crf: 26,
                     encoder_preset: "fast".to_string(),
+                    ..ExportSettings::default()
+                },
+            },
+            Self {
+                name: "AV2 — Next-Gen High Efficiency (SVT-AV2 · IVF)".to_string(),
+                settings: ExportSettings {
+                    processing_mode: VideoProcessingMode::FullProcessing,
+                    container: ContainerFormat::Ivf,
+                    video_encoder: "svtav2".to_string(),
+                    crf: 35,
+                    encoder_preset: "fast".to_string(),
+                    audio_processing_mode: AudioProcessingMode::NoAudio,
                     ..ExportSettings::default()
                 },
             },
@@ -3372,6 +3403,27 @@ fn map_vvenc_preset(preset: &str) -> &'static str {
     }
 }
 
+/// Maps CutDub speed preset strings onto SVT-AV2 presets (`-2..=5`, default `5` fastest).
+pub fn map_svtav2_preset(preset: &str) -> &'static str {
+    match preset {
+        "ultrafast" | "superfast" | "veryfast" | "faster" | "fast" | "5" => "5",
+        "4" => "4",
+        "medium" | "3" => "3",
+        "slow" | "2" => "2",
+        "slower" | "1" => "1",
+        "veryslow" | "0" => "0",
+        "-1" => "-1",
+        "-2" => "-2",
+        _ => "5",
+    }
+}
+
+/// Maps CutDub's CRF slider (`0..=63`) linearly to SVT-AV2's `--crf` q-index (`0..=255`).
+/// `crf = 35` maps cleanly to SVT-AV2's default `140`.
+pub fn map_svtav2_crf(crf: u8) -> i32 {
+    ((crf as i32) * 4).clamp(0, 255)
+}
+
 fn matching_smart_encoder(source_codec: &str, fallback_encoder: &str) -> String {
     let codec = source_codec.to_lowercase();
     let fb = fallback_encoder.to_lowercase();
@@ -4312,6 +4364,32 @@ fn execute_single_segment_task(
                 tx,
             );
         }
+    }
+
+    let is_svtav2 = matches!(
+        settings.video_encoder.as_str(),
+        "svtav2" | "libsvtav2" | "av2"
+    );
+    if settings.processing_mode != VideoProcessingMode::DirectStreamCopy && is_svtav2 {
+        let Some(svtav2_path) = &binaries.svtav2_path else {
+            return Err(ExportError::FfmpegFailed(
+                "SVT-AV2 (svtav2) is not installed. Use \"Download SVT-AV2 (AV2)\" in the Export tab or Tools -> FFmpeg Toolchain.".into(),
+            ));
+        };
+        return run_external_svtav2_segment_export(
+            binaries,
+            svtav2_path,
+            project,
+            seg,
+            filters,
+            settings,
+            output_path,
+            seg_virtual_range,
+            total_duration,
+            base_completed,
+            cancel_flag,
+            tx,
+        );
     }
 
     let mut _vidstab_dir: Option<tempfile::TempDir> = None;
@@ -7439,6 +7517,236 @@ fn run_external_vvenc_segment_export(
     Ok(())
 }
 
+/// Executes an AV2 encode by piping FFmpeg-decoded Y4M (`yuv4mpegpipe`) directly into
+/// standalone `svtav2`, producing a conformant `.ivf` AV2 bitstream (`libavm v1.0.0`).
+#[allow(clippy::too_many_arguments)]
+fn run_external_svtav2_segment_export(
+    binaries: &FfmpegBinaries,
+    svtav2_path: &Path,
+    project: &Project,
+    seg: &EditSegment,
+    filters: &FilterPipeline,
+    settings: &ExportSettings,
+    output_path: &Path,
+    seg_virtual_range: Option<(u64, u64)>,
+    total_duration: TimestampUs,
+    base_completed: TimestampUs,
+    cancel_flag: &Arc<AtomicBool>,
+    tx: &mpsc::Sender<ExportEvent>,
+) -> Result<(), ExportError> {
+    let src = project
+        .source_by_id(seg.source_id)
+        .ok_or(ExportError::EmptyTimeline)?;
+
+    let start_pts = src.timing.frame_to_timestamp(seg.start_frame);
+    let end_pts = src.timing.frame_to_timestamp(seg.end_frame);
+    let duration_secs = ((end_pts.0 - start_pts.0).max(1_000)) as f64 / 1_000_000.0;
+    let resolved_fr = resolve_segment_frame_rate(binaries, project, src, settings, duration_secs);
+    let out_fps = resolved_fr.output_fps.max(0.1);
+    let expected_frames = ((duration_secs / resolved_fr.assume_speed_factor) * out_fps)
+        .round()
+        .max(1.0);
+
+    let (mut vf_chain, out_w, out_h) =
+        filters.to_ffmpeg_filtergraph_for_range(src.width, src.height, seg_virtual_range);
+    let mut final_w = out_w;
+    let mut final_h = out_h;
+    if let Some((req_w, req_h)) = settings.custom_resolution {
+        let w = req_w.max(2) & !1;
+        let h = req_h.max(2) & !1;
+        if w != out_w || h != out_h {
+            let expr = format!("scale={w}:{h}");
+            vf_chain = Some(match vf_chain {
+                Some(existing) => format!("{existing},{expr}"),
+                None => expr,
+            });
+            final_w = w;
+            final_h = h;
+        }
+    }
+    if resolved_fr.has_conversion {
+        let fr_expr = if let Some(n) = resolved_fr.decimate_factor {
+            format!("select='not(mod(n\\,{n}))',setpts=N/FRAME_RATE/TB")
+        } else {
+            format!("fps={out_fps:.6}")
+        };
+        vf_chain = Some(match vf_chain {
+            Some(existing) => format!("{existing},{fr_expr}"),
+            None => fr_expr,
+        });
+    }
+    let _ = (final_w, final_h);
+
+    let is_10bit = matches!(
+        settings.pixel_format,
+        VideoPixelFormat::Yuv420p10le | VideoPixelFormat::Yuv422p10le
+    );
+    let y4m_pix_fmt = if is_10bit { "yuv420p10le" } else { "yuv420p" };
+
+    // 1. Spawn FFmpeg decoding & filtering into Y4M stdout pipe
+    let mut dec_cmd = Command::new(&binaries.ffmpeg_path);
+    configure_background_command(&mut dec_cmd);
+    dec_cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
+    if settings.use_hwaccel_decode {
+        dec_cmd.args(["-hwaccel", "auto"]);
+    } else {
+        dec_cmd.args(["-threads", "0", "-thread_type", "frame+slice"]);
+    }
+    if start_pts.0 > 0 {
+        dec_cmd
+            .arg("-ss")
+            .arg(format!("{:.6}", start_pts.as_seconds_f64()));
+    }
+    dec_cmd.arg("-i").arg(&src.path);
+    dec_cmd.arg("-t").arg(format!("{duration_secs:.6}"));
+    dec_cmd.args(["-map", &format!("0:{}", src.video_stream_index)]);
+    if let Some(ref vf) = vf_chain {
+        dec_cmd.args(["-vf", vf]);
+    }
+    dec_cmd.args([
+        "-pix_fmt",
+        y4m_pix_fmt,
+        "-strict",
+        "-1",
+        "-f",
+        "yuv4mpegpipe",
+        "pipe:1",
+    ]);
+    dec_cmd.stdout(Stdio::piped());
+    dec_cmd.stderr(Stdio::piped());
+
+    let mut dec_child = dec_cmd.spawn()?;
+    let dec_stdout = dec_child
+        .stdout
+        .take()
+        .ok_or_else(|| ExportError::FfmpegFailed("Missing FFmpeg Y4M stdout pipe".into()))?;
+    let dec_stderr = dec_child.stderr.take();
+    let dec_err_thread = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut r) = dec_stderr {
+            let _ = r.read_to_string(&mut s);
+        }
+        s
+    });
+
+    // 2. Spawn standalone svtav2 reading Y4M from stdin
+    let svt_preset = map_svtav2_preset(&settings.encoder_preset);
+    let target_v_kbps = settings.effective_video_bitrate_kbps(duration_secs, 0);
+
+    let mut enc_cmd = Command::new(svtav2_path);
+    configure_background_command(&mut enc_cmd);
+    enc_cmd
+        .args(["-i", "stdin", "-b"])
+        .arg(output_path)
+        .args(["--ivf", "--preset", svt_preset, "--progress", "2"]);
+    if is_10bit {
+        enc_cmd.args(["--input-depth", "10"]);
+    }
+    if let Some(kbps) = target_v_kbps {
+        enc_cmd.args(["--rc", "1", "--tbr", &kbps.clamp(1, 100_000).to_string()]);
+    } else {
+        let q_idx = map_svtav2_crf(settings.crf);
+        enc_cmd.args(["--rc", "0", "--crf", &q_idx.to_string()]);
+    }
+    enc_cmd
+        .stdin(Stdio::from(dec_stdout))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    let mut enc_child = enc_cmd.spawn()?;
+    let enc_stderr = enc_child
+        .stderr
+        .take()
+        .ok_or_else(|| ExportError::FfmpegFailed("Missing svtav2 stderr pipe".into()))?;
+
+    let start_instant = Instant::now();
+    let reader = BufReader::new(enc_stderr);
+    let mut last_error = String::new();
+    let mut last_frames = 0u64;
+
+    for line_res in reader.lines() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            let _ = enc_child.kill();
+            let _ = dec_child.kill();
+            let _ = enc_child.wait();
+            let _ = dec_child.wait();
+            let _ = dec_err_thread.join();
+            return Err(ExportError::Cancelled);
+        }
+        let Ok(line) = line_res else { break };
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("error") || lower.contains("invalid") {
+            last_error = trimmed.to_string();
+        }
+        if let Some(frames) = parse_svtav2_progress_frames(trimmed) {
+            last_frames = last_frames.max(frames);
+            let cur_time_us = ((last_frames as f64 / out_fps) * 1_000_000.0).round() as i64;
+            let elapsed = start_instant.elapsed().as_secs_f32().max(0.001);
+            let cur_fps = (last_frames as f32) / elapsed;
+            let speed_x = (cur_fps as f64) / out_fps;
+            let cur_size = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+            let encoded = TimestampUs(base_completed.0 + cur_time_us);
+            let fraction = ((last_frames as f64 / expected_frames) as f32).clamp(0.0, 0.98);
+            let _ = tx.send(ExportEvent::Progress {
+                fraction,
+                encoded_time: encoded,
+                total_duration,
+                fps: cur_fps,
+                speed: format!("{speed_x:.2}x AV2"),
+                size_bytes: cur_size,
+            });
+        }
+    }
+
+    let enc_status = enc_child.wait()?;
+    let dec_status = dec_child.wait()?;
+    let dec_err = dec_err_thread.join().unwrap_or_default();
+
+    if !dec_status.success() && !enc_status.success() {
+        return Err(ExportError::FfmpegFailed(format!(
+            "FFmpeg Y4M decode for SVT-AV2 failed: {}",
+            dec_err.trim()
+        )));
+    }
+    if !enc_status.success() {
+        return Err(ExportError::FfmpegFailed(format!(
+            "SVT-AV2 encode failed: {}",
+            if last_error.is_empty() {
+                format!("exit status {enc_status}")
+            } else {
+                last_error
+            }
+        )));
+    }
+    Ok(())
+}
+
+fn parse_svtav2_progress_frames(line: &str) -> Option<u64> {
+    // Matches SVT-AV1/SVT-AV2 `--progress 2` lines such as "Encoding:    42/120" or "Frames: 42"
+    if let Some(idx) = line.find("Encoding:") {
+        let rest = line[idx + "Encoding:".len()..].trim_start();
+        let num_str = rest
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap_or("");
+        if let Ok(n) = num_str.parse::<u64>() {
+            return Some(n);
+        }
+    }
+    if let Some(idx) = line.find("Frames:") {
+        let rest = line[idx + "Frames:".len()..].trim_start();
+        let num_str = rest
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap_or("");
+        if let Ok(n) = num_str.parse::<u64>() {
+            return Some(n);
+        }
+    }
+    None
+}
+
 /// Patches the ISO-BMFF `ctts` (Composition Time to Sample) box in `mp4_path` in-place
 /// using the exact Picture Order Counts (`pocs`) emitted by `vvencapp`.
 fn patch_mp4_ctts_from_pocs(mp4_path: &Path, pocs: &[i64]) -> Result<(), ExportError> {
@@ -9043,5 +9351,30 @@ mod tests {
             }
         }
         assert_eq!(off_count, 0, "Expected 0 preview frames when disabled");
+    }
+
+    #[test]
+    fn test_svtav2_mappings_container_and_preset() {
+        assert_eq!(ContainerFormat::Ivf.extension(), "ivf");
+        assert_eq!(map_svtav2_preset("ultrafast"), "5");
+        assert_eq!(map_svtav2_preset("fast"), "5");
+        assert_eq!(map_svtav2_preset("medium"), "3");
+        assert_eq!(map_svtav2_preset("slow"), "2");
+        assert_eq!(map_svtav2_preset("veryslow"), "0");
+        assert_eq!(map_svtav2_preset("-2"), "-2");
+
+        assert_eq!(map_svtav2_crf(0), 0);
+        assert_eq!(map_svtav2_crf(35), 140);
+        assert_eq!(map_svtav2_crf(63), 252);
+
+        assert_eq!(parse_svtav2_progress_frames("Encoding:   42/120  15.2 fps"), Some(42));
+        assert_eq!(parse_svtav2_progress_frames("Frames: 18"), Some(18));
+        assert_eq!(parse_svtav2_progress_frames("Svt[info]: done"), None);
+
+        let presets = EncodingPreset::built_in_presets();
+        let av2 = presets.iter().find(|p| p.settings.video_encoder == "svtav2").unwrap();
+        assert_eq!(av2.settings.container, ContainerFormat::Ivf);
+        assert!(av2.available_with(&capabilities(&[])).is_none());
+        assert!(av2.available_with(&capabilities(&["svtav2"])).is_some());
     }
 }

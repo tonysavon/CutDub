@@ -445,6 +445,12 @@ impl CutDubApp {
                 if ManagedTool::Waifu2x.primary_binary_present(&app.paths) {
                     managed.push(ManagedTool::Waifu2x);
                 }
+                if ManagedTool::Vvenc.primary_binary_present(&app.paths) {
+                    managed.push(ManagedTool::Vvenc);
+                }
+                if ManagedTool::SvtAv2.primary_binary_present(&app.paths) {
+                    managed.push(ManagedTool::SvtAv2);
+                }
                 if !managed.is_empty() {
                     app.tool_update_check = Some(start_tool_update_check(app.paths.clone(), managed));
                 }
@@ -773,6 +779,8 @@ impl CutDubApp {
         let tools = if manual {
             vec![
                 ManagedTool::Ffmpeg,
+                ManagedTool::Vvenc,
+                ManagedTool::SvtAv2,
                 ManagedTool::Rife,
                 ManagedTool::RealEsrgan,
                 ManagedTool::Waifu2x,
@@ -790,6 +798,12 @@ impl CutDubApp {
             }
             if ManagedTool::Waifu2x.primary_binary_present(&self.paths) {
                 m.push(ManagedTool::Waifu2x);
+            }
+            if ManagedTool::Vvenc.primary_binary_present(&self.paths) {
+                m.push(ManagedTool::Vvenc);
+            }
+            if ManagedTool::SvtAv2.primary_binary_present(&self.paths) {
+                m.push(ManagedTool::SvtAv2);
             }
             m
         };
@@ -7057,7 +7071,64 @@ impl CutDubApp {
                         let _ = self.settings.save(&self.paths);
                     }
 
+                    let has_svtav2 = self
+                        .binaries
+                        .as_ref()
+                        .is_some_and(|b| b.svtav2_path.is_some());
+                    let has_vvenc = self.capabilities.has_encoder("libvvenc");
+                    if !has_svtav2 || !has_vvenc {
+                        let dl_busy = self.tool_download.is_some();
+                        let active_dl = self.tool_download_status.clone();
+                        let mut req_codec_dl: Option<ManagedTool> = None;
+                        let mut cancel_codec_dl = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Optional Codecs:").small().weak());
+                            if !has_svtav2
+                                && ui
+                                    .add_enabled(
+                                        !dl_busy,
+                                        egui::Button::new("Download SVT-AV2 (AV2)").small(),
+                                    )
+                                    .clicked()
+                            {
+                                req_codec_dl = Some(ManagedTool::SvtAv2);
+                            }
+                            if !has_vvenc
+                                && ui
+                                    .add_enabled(
+                                        !dl_busy,
+                                        egui::Button::new("Download VVenC (H.266/VVC)").small(),
+                                    )
+                                    .clicked()
+                            {
+                                req_codec_dl = Some(ManagedTool::Vvenc);
+                            }
+                        });
+                        for tool in [ManagedTool::SvtAv2, ManagedTool::Vvenc] {
+                            if render_tool_download_progress(ui, tool, active_dl.as_ref()) {
+                                cancel_codec_dl = true;
+                            }
+                        }
+                        if cancel_codec_dl {
+                            if let Some(h) = &self.tool_download {
+                                h.cancel();
+                            }
+                        }
+                        if let Some(tool) = req_codec_dl {
+                            self.start_managed_tool_download(tool);
+                        }
+                    }
+
                     let enc_name = self.export_settings.video_encoder.as_str();
+                    if enc_name == "svtav2" {
+                        ui.label(
+                            RichText::new(
+                                "AV2 exports a conformant .ivf video bitstream (libavm v1.0.0). Upstream FFmpeg does not yet mux AV2 into MP4/MKV, so audio is omitted.",
+                            )
+                            .small()
+                            .color(Color32::from_rgb(245, 195, 95)),
+                        );
+                    }
                     let accel_label = if enc_name.ends_with("_amf") {
                         "⚡ Hardware-accelerated GPU encoding active (AMD AMF)".to_string()
                     } else if enc_name.ends_with("_nvenc") {
@@ -7103,10 +7174,18 @@ impl CutDubApp {
 
                     match self.export_settings.rate_control_mode {
                         VideoRateControlMode::Crf => {
-                            ui.add(
-                                egui::Slider::new(&mut self.export_settings.crf, 0..=51)
-                                    .text("CRF / Quality (lower = higher quality)"),
-                            );
+                            if enc_name == "svtav2" {
+                                let q_idx = redub_export::map_svtav2_crf(self.export_settings.crf);
+                                ui.add(
+                                    egui::Slider::new(&mut self.export_settings.crf, 0..=63)
+                                        .text(format!("CRF (SVT-AV2 q-index: {q_idx}/255)")),
+                                );
+                            } else {
+                                ui.add(
+                                    egui::Slider::new(&mut self.export_settings.crf, 0..=51)
+                                        .text("CRF / Quality (lower = higher quality)"),
+                                );
+                            }
                         }
                         VideoRateControlMode::TargetBitrateKbps => {
                             ui.add(
@@ -8936,6 +9015,52 @@ impl CutDubApp {
                                 if let Some(vvenc_ver) = &bins.vvencapp_version {
                                     ui.monospace(format!("vvc ver:    {vvenc_ver}"));
                                 }
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.monospace("vvencapp:   Not installed (optional H.266/VVC)");
+                                    if ui
+                                        .add_enabled(
+                                            !dl_busy,
+                                            egui::Button::new("Download VVenC (H.266/VVC)"),
+                                        )
+                                        .clicked()
+                                    {
+                                        request_download = Some(ManagedTool::Vvenc);
+                                    }
+                                });
+                                if render_tool_download_progress(
+                                    ui,
+                                    ManagedTool::Vvenc,
+                                    active_dl_status.as_ref(),
+                                ) {
+                                    cancel_download = true;
+                                }
+                            }
+                            if let Some(svt_path) = &bins.svtav2_path {
+                                ui.monospace(format!("svtav2:     {}", svt_path.display()));
+                                if let Some(svt_ver) = &bins.svtav2_version {
+                                    ui.monospace(format!("av2 ver:    {svt_ver}"));
+                                }
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.monospace("svtav2:     Not installed (optional AV2 encoder)");
+                                    if ui
+                                        .add_enabled(
+                                            !dl_busy,
+                                            egui::Button::new("Download SVT-AV2 (AV2)"),
+                                        )
+                                        .clicked()
+                                    {
+                                        request_download = Some(ManagedTool::SvtAv2);
+                                    }
+                                });
+                                if render_tool_download_progress(
+                                    ui,
+                                    ManagedTool::SvtAv2,
+                                    active_dl_status.as_ref(),
+                                ) {
+                                    cancel_download = true;
+                                }
                             }
                             if let Some(rife_path) = &bins.rife_path {
                                 ui.monospace(format!("rife gpu:   {}", rife_path.display()));
@@ -9196,6 +9321,8 @@ impl CutDubApp {
                                 if matches!(
                                     info.tool,
                                     ManagedTool::Ffmpeg
+                                        | ManagedTool::Vvenc
+                                        | ManagedTool::SvtAv2
                                         | ManagedTool::Rife
                                         | ManagedTool::RealEsrgan
                                         | ManagedTool::Waifu2x

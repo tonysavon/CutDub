@@ -1144,6 +1144,8 @@ mod tests {
             ffprobe_version: String::new(),
             vvencapp_path: None,
             vvencapp_version: None,
+            svtav2_path: None,
+            svtav2_version: None,
             rife_path: None,
             rife_version: None,
             realesrgan_path: None,

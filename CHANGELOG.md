@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Added **AV2** video encoding support powered by **AOMedia SVT-AV2** (`svtav2` -> `.ivf` bitstream, 8-bit/10-bit, CRF & VBR target bitrate/size, progress tracking, built-in `AV2 — Next-Gen High Efficiency` preset).
+- Made both **SVT-AV2 (AV2)** and **VVenC (H.266/VVC `vvencapp`)** one-click downloadable managed codec plugins (with automated cross-platform CI builds via `.github/workflows/build-codecs.yml` published to `codecs-latest` and daily update checks), alongside FFmpeg/ffprobe, RIFE AI, Real-ESRGAN AI, Waifu2x AI, and all 4 ONNX AI models.
+
 ## 0.2.0
 
 - Fixed **DeLogo** native-to-preview coordinate scaling (for both standard CPU and AI LaMa previews) and switched LaMa AI Inpainting on macOS to exact FP32 CPU execution to eliminate CoreML FP16 FFT dark-box collapse and context leaks.
