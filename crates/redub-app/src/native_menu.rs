@@ -157,6 +157,13 @@ impl NativeMenu {
         // App menu
         let app_menu = Submenu::new("CutDub", true);
         let app_about = add_item(&mut commands, "About CutDub", true, None, MenuCommand::ShowAbout);
+        let app_settings = add_item(
+            &mut commands,
+            "Settings…",
+            true,
+            Some(cmd_accel(false, Code::Comma)),
+            MenuCommand::ShowSettings,
+        );
         let app_quit = add_item(
             &mut commands,
             "Quit CutDub",
@@ -168,6 +175,8 @@ impl NativeMenu {
             &app_menu,
             &[
                 &app_about,
+                &PredefinedMenuItem::separator(),
+                &app_settings,
                 &PredefinedMenuItem::separator(),
                 &PredefinedMenuItem::services(None),
                 &PredefinedMenuItem::separator(),
@@ -570,6 +579,13 @@ impl NativeMenu {
             None,
             MenuCommand::RunAutomationScript,
         );
+        let show_settings = add_item(
+            &mut commands,
+            "Settings…",
+            true,
+            None,
+            MenuCommand::ShowSettings,
+        );
         let show_ffmpeg = add_item(
             &mut commands,
             "FFmpeg Capabilities & Cache Telemetry…",
@@ -594,6 +610,7 @@ impl NativeMenu {
                 &save_script,
                 &run_script,
                 &PredefinedMenuItem::separator(),
+                &show_settings,
                 &show_ffmpeg,
                 &scan_packet_index,
             ],

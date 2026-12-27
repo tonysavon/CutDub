@@ -4,6 +4,8 @@
 
 - Added **AV2** video encoding support powered by **AOMedia SVT-AV2** (`svtav2` -> `.ivf` bitstream, 8-bit/10-bit, CRF & VBR target bitrate/size, progress tracking, built-in `AV2 — Next-Gen High Efficiency` preset).
 - Made both **SVT-AV2 (AV2)** and **VVenC (H.266/VVC `vvencapp`)** one-click downloadable managed codec plugins (with automated cross-platform CI builds via `.github/workflows/build-codecs.yml` published to `codecs-latest` and daily update checks), alongside FFmpeg/ffprobe, RIFE AI, Real-ESRGAN AI, Waifu2x AI, and all 4 ONNX AI models.
+- Extended automatic & manual update checking to **all 10 CutDub-managed components** — including all 4 ONNX AI filter models (**LaMa**, **Zero-DCE++**, **DDColor**, and **NAFNet**) via exact HuggingFace SHA-256 `HEAD` checks with automatic migration from legacy static manifests.
+- Added a dedicated, native resizable **Settings (`Cmd/Ctrl+,`)** window (`CutDub -> Settings…` on macOS, `Tools -> Settings…` on Windows/Linux) with on-by-default update checking and auto-update toggles, **Check for Updates Now**, **Update All**, per-component download/update status, and Preview & Hardware settings.
 
 ## 0.2.0
 

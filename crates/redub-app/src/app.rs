@@ -141,6 +141,7 @@ pub(crate) enum MenuCommand {
     ShowSceneDetector,
     SaveAutomationScript,
     RunAutomationScript,
+    ShowSettings,
     ShowFfmpegInfo,
     ScanPacketIndex,
     // Help
@@ -215,6 +216,7 @@ pub struct CutDubApp {
     gpu_framegen_device: Option<String>,
     gpu_auto_recommendation: Option<(GpuOpticalFlowQuality, f64)>,
     show_shortcuts_dialog: bool,
+    show_settings_dialog: bool,
     show_ffmpeg_dialog: bool,
     show_about_dialog: bool,
 
@@ -373,6 +375,7 @@ impl CutDubApp {
             gpu_framegen_device,
             gpu_auto_recommendation: None,
             show_shortcuts_dialog: false,
+            show_settings_dialog: false,
             show_ffmpeg_dialog,
             show_about_dialog: false,
             timing_scan_rx: None,
@@ -432,25 +435,10 @@ impl CutDubApp {
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             if now.saturating_sub(app.settings.last_tool_update_check_unix) >= 86_400 {
-                let mut managed = Vec::new();
-                if ManagedTool::Ffmpeg.primary_binary_present(&app.paths) {
-                    managed.push(ManagedTool::Ffmpeg);
-                }
-                if ManagedTool::Rife.primary_binary_present(&app.paths) {
-                    managed.push(ManagedTool::Rife);
-                }
-                if ManagedTool::RealEsrgan.primary_binary_present(&app.paths) {
-                    managed.push(ManagedTool::RealEsrgan);
-                }
-                if ManagedTool::Waifu2x.primary_binary_present(&app.paths) {
-                    managed.push(ManagedTool::Waifu2x);
-                }
-                if ManagedTool::Vvenc.primary_binary_present(&app.paths) {
-                    managed.push(ManagedTool::Vvenc);
-                }
-                if ManagedTool::SvtAv2.primary_binary_present(&app.paths) {
-                    managed.push(ManagedTool::SvtAv2);
-                }
+                let managed: Vec<ManagedTool> = ManagedTool::ALL
+                    .into_iter()
+                    .filter(|t| t.primary_binary_present(&app.paths))
+                    .collect();
                 if !managed.is_empty() {
                     app.tool_update_check = Some(start_tool_update_check(app.paths.clone(), managed));
                 }
@@ -777,35 +765,12 @@ impl CutDubApp {
             return;
         }
         let tools = if manual {
-            vec![
-                ManagedTool::Ffmpeg,
-                ManagedTool::Vvenc,
-                ManagedTool::SvtAv2,
-                ManagedTool::Rife,
-                ManagedTool::RealEsrgan,
-                ManagedTool::Waifu2x,
-            ]
+            ManagedTool::ALL.to_vec()
         } else {
-            let mut m = Vec::new();
-            if ManagedTool::Ffmpeg.primary_binary_present(&self.paths) {
-                m.push(ManagedTool::Ffmpeg);
-            }
-            if ManagedTool::Rife.primary_binary_present(&self.paths) {
-                m.push(ManagedTool::Rife);
-            }
-            if ManagedTool::RealEsrgan.primary_binary_present(&self.paths) {
-                m.push(ManagedTool::RealEsrgan);
-            }
-            if ManagedTool::Waifu2x.primary_binary_present(&self.paths) {
-                m.push(ManagedTool::Waifu2x);
-            }
-            if ManagedTool::Vvenc.primary_binary_present(&self.paths) {
-                m.push(ManagedTool::Vvenc);
-            }
-            if ManagedTool::SvtAv2.primary_binary_present(&self.paths) {
-                m.push(ManagedTool::SvtAv2);
-            }
-            m
+            ManagedTool::ALL
+                .into_iter()
+                .filter(|t| t.primary_binary_present(&self.paths))
+                .collect()
         };
         if tools.is_empty() {
             return;
@@ -868,6 +833,16 @@ impl CutDubApp {
             match outcome {
                 Ok((tool, install_dir)) => {
                     self.reload_toolchain();
+                    if tool.is_onnx_model()
+                        || matches!(tool, ManagedTool::RealEsrgan | ManagedTool::Waifu2x)
+                    {
+                        self.ai_preview_worker = None;
+                        self.ai_preview_cache.clear();
+                        self.ai_preview_applied_key = None;
+                        self.ai_preview_in_flight = None;
+                        self.ai_preview_debounce = None;
+                        self.ai_preview_generation = self.ai_preview_generation.wrapping_add(1);
+                    }
                     if let Some(info) = self.tool_updates.iter_mut().find(|i| i.tool == tool) {
                         info.installed_version =
                             read_installed_manifest(&self.paths, tool).map(|m| m.display_version);
@@ -936,8 +911,8 @@ impl CutDubApp {
                                 updatable.iter().map(|t| t.display_name()).collect();
                             self.set_status(
                                 format!(
-                                    "Update available for {} — open Tools -> FFmpeg Toolchain to update.",
-                                    names.join(" & ")
+                                    "Update available for {} — open Settings (Cmd/Ctrl+,) to update.",
+                                    names.join(", ")
                                 ),
                                 false,
                             );
@@ -1928,6 +1903,10 @@ impl CutDubApp {
                 if i.consume_key(Modifiers::COMMAND, Key::R) {
                     open_framerate_dialog = true;
                 }
+                if i.consume_key(Modifiers::COMMAND, Key::Comma) {
+                    self.show_settings_dialog = true;
+                    focus_dialog_viewport(ctx, "cutdub_dialog_settings");
+                }
             }
 
             // Undo / Redo (Cmd+Y has no native accelerator so it remains handled here)
@@ -2436,6 +2415,10 @@ impl CutDubApp {
                 }
             }
             MenuCommand::RunAutomationScript => self.run_automation_script_dialog(),
+            MenuCommand::ShowSettings => {
+                self.show_settings_dialog = true;
+                focus_dialog_viewport(ctx, "cutdub_dialog_settings");
+            }
             MenuCommand::ShowFfmpegInfo => {
                 self.show_ffmpeg_dialog = true;
                 focus_dialog_viewport(ctx, "cutdub_dialog_ffmpeg");
@@ -2793,6 +2776,10 @@ impl CutDubApp {
                     self.execute_menu_command(&ctx, MenuCommand::RunAutomationScript);
                 }
                 ui.separator();
+                if ui.button("Settings... (Cmd/Ctrl+,)").clicked() {
+                    ui.close_menu();
+                    self.execute_menu_command(&ctx, MenuCommand::ShowSettings);
+                }
                 if ui.button("FFmpeg Capabilities & Cache Telemetry...").clicked() {
                     ui.close_menu();
                     self.execute_menu_command(&ctx, MenuCommand::ShowFfmpegInfo);
@@ -5139,6 +5126,22 @@ impl CutDubApp {
             .tool_updates
             .iter()
             .any(|i| i.tool == ManagedTool::Waifu2x && i.update_available);
+        let lama_update_available = self
+            .tool_updates
+            .iter()
+            .any(|i| i.tool == ManagedTool::LamaInpaint && i.update_available);
+        let zero_dce_update_available = self
+            .tool_updates
+            .iter()
+            .any(|i| i.tool == ManagedTool::ZeroDceLowLight && i.update_available);
+        let ddcolor_update_available = self
+            .tool_updates
+            .iter()
+            .any(|i| i.tool == ManagedTool::DdColor && i.update_available);
+        let nafnet_update_available = self
+            .tool_updates
+            .iter()
+            .any(|i| i.tool == ManagedTool::NafnetDeblur && i.update_available);
         let dl_busy = self.tool_download.is_some();
         let active_dl_status = self.tool_download_status.clone();
         let ai_sr_preview_busy = self.ai_preview_in_flight.is_some();
@@ -5734,11 +5737,30 @@ impl CutDubApp {
                                     .text("Low-Light Strength"),
                             );
                             if has_zero_dce_model {
-                                ui.label(
-                                    RichText::new("[Zero-DCE++ Ready]")
-                                        .small()
-                                        .color(Color32::from_rgb(110, 225, 145)),
-                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("[Zero-DCE++ Ready]")
+                                            .small()
+                                            .color(Color32::from_rgb(110, 225, 145)),
+                                    );
+                                    if zero_dce_update_available
+                                        && ui
+                                            .add_enabled(
+                                                !dl_busy,
+                                                egui::Button::new("Update Model").small(),
+                                            )
+                                            .clicked()
+                                    {
+                                        request_onnx_dl = Some(ManagedTool::ZeroDceLowLight);
+                                    }
+                                });
+                                if render_tool_download_progress(
+                                    ui,
+                                    ManagedTool::ZeroDceLowLight,
+                                    active_dl_status.as_ref(),
+                                ) {
+                                    cancel_onnx_dl = true;
+                                }
                             } else {
                                 if ui
                                     .add_enabled(
@@ -5766,11 +5788,30 @@ impl CutDubApp {
                                     .text("Colorization Strength"),
                             );
                             if has_ddcolor_model {
-                                ui.label(
-                                    RichText::new("[DDColor Ready]")
-                                        .small()
-                                        .color(Color32::from_rgb(110, 225, 145)),
-                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("[DDColor Ready]")
+                                            .small()
+                                            .color(Color32::from_rgb(110, 225, 145)),
+                                    );
+                                    if ddcolor_update_available
+                                        && ui
+                                            .add_enabled(
+                                                !dl_busy,
+                                                egui::Button::new("Update Model").small(),
+                                            )
+                                            .clicked()
+                                    {
+                                        request_onnx_dl = Some(ManagedTool::DdColor);
+                                    }
+                                });
+                                if render_tool_download_progress(
+                                    ui,
+                                    ManagedTool::DdColor,
+                                    active_dl_status.as_ref(),
+                                ) {
+                                    cancel_onnx_dl = true;
+                                }
                             } else {
                                 if ui
                                     .add_enabled(
@@ -5890,11 +5931,30 @@ impl CutDubApp {
                                 .color(Color32::from_rgb(130, 210, 255)),
                             );
                             if has_nafnet_model {
-                                ui.label(
-                                    RichText::new("[NAFNet AI Ready]")
-                                        .small()
-                                        .color(Color32::from_rgb(110, 225, 145)),
-                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("[NAFNet AI Ready]")
+                                            .small()
+                                            .color(Color32::from_rgb(110, 225, 145)),
+                                    );
+                                    if nafnet_update_available
+                                        && ui
+                                            .add_enabled(
+                                                !dl_busy,
+                                                egui::Button::new("Update Model").small(),
+                                            )
+                                            .clicked()
+                                    {
+                                        request_onnx_dl = Some(ManagedTool::NafnetDeblur);
+                                    }
+                                });
+                                if render_tool_download_progress(
+                                    ui,
+                                    ManagedTool::NafnetDeblur,
+                                    active_dl_status.as_ref(),
+                                ) {
+                                    cancel_onnx_dl = true;
+                                }
                                 if project_loaded {
                                     if ai_sr_preview_busy {
                                         ui.horizontal(|ui| {
@@ -6365,11 +6425,30 @@ impl CutDubApp {
                                 .color(Color32::from_rgb(130, 210, 255)),
                             );
                             if has_lama_model {
-                                ui.label(
-                                    RichText::new("[LaMa AI Ready]")
-                                        .small()
-                                        .color(Color32::from_rgb(110, 225, 145)),
-                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("[LaMa AI Ready]")
+                                            .small()
+                                            .color(Color32::from_rgb(110, 225, 145)),
+                                    );
+                                    if lama_update_available
+                                        && ui
+                                            .add_enabled(
+                                                !dl_busy,
+                                                egui::Button::new("Update Model").small(),
+                                            )
+                                            .clicked()
+                                    {
+                                        request_onnx_dl = Some(ManagedTool::LamaInpaint);
+                                    }
+                                });
+                                if render_tool_download_progress(
+                                    ui,
+                                    ManagedTool::LamaInpaint,
+                                    active_dl_status.as_ref(),
+                                ) {
+                                    cancel_onnx_dl = true;
+                                }
                                 if project_loaded {
                                     if ai_sr_preview_busy {
                                         ui.horizontal(|ui| {
@@ -8952,6 +9031,10 @@ impl CutDubApp {
                                         "Cmd/Ctrl + R",
                                         "Open Frame Rate, Slow Motion & AI Frame Gen dialog",
                                     ),
+                                    (
+                                        "Cmd/Ctrl + ,",
+                                        "Open Settings & Managed Component Updates",
+                                    ),
                                 ];
                                 for (k, desc) in pairs {
                                     ui.label(RichText::new(k).monospace().strong());
@@ -8995,6 +9078,7 @@ impl CutDubApp {
             let mut request_download: Option<ManagedTool> = None;
             let mut cancel_download = false;
             let mut check_updates_now = false;
+            let mut open_settings = false;
             let active_dl_status = self.tool_download_status.clone();
             let dl_busy = self.tool_download.is_some();
             let checking_updates = self.tool_update_check.is_some();
@@ -9268,6 +9352,9 @@ impl CutDubApp {
                                 } else if ui.button("Check for Updates").clicked() {
                                     check_updates_now = true;
                                 }
+                                if ui.button("Open Settings...").clicked() {
+                                    open_settings = true;
+                                }
                                 if let Some(err) = &update_err {
                                     ui.label(
                                         RichText::new(err)
@@ -9318,15 +9405,7 @@ impl CutDubApp {
                                         }
                                     }
                                 });
-                                if matches!(
-                                    info.tool,
-                                    ManagedTool::Ffmpeg
-                                        | ManagedTool::Vvenc
-                                        | ManagedTool::SvtAv2
-                                        | ManagedTool::Rife
-                                        | ManagedTool::RealEsrgan
-                                        | ManagedTool::Waifu2x
-                                ) && render_tool_download_progress(
+                                if render_tool_download_progress(
                                     ui,
                                     info.tool,
                                     active_dl_status.as_ref(),
@@ -9436,7 +9515,365 @@ impl CutDubApp {
                 self.start_managed_tool_download(tool);
                 ctx.request_repaint();
             }
+            if open_settings {
+                self.show_settings_dialog = true;
+                focus_dialog_viewport(ctx, "cutdub_dialog_settings");
+            }
             self.show_ffmpeg_dialog = open;
+        }
+
+        // 3b. CutDub Settings Dialog (Updates, Managed Components, Preview & Hardware)
+        if self.show_settings_dialog {
+            let mut open = self.show_settings_dialog;
+            let mut request_download: Option<ManagedTool> = None;
+            let mut cancel_download = false;
+            let mut check_updates_now = false;
+            let mut update_all_tools: Vec<ManagedTool> = Vec::new();
+            let active_dl_status = self.tool_download_status.clone();
+            let dl_busy = self.tool_download.is_some();
+            let checking_updates = self.tool_update_check.is_some();
+            let updates_snapshot = self.tool_updates.clone();
+            let update_err = self.last_update_check_error.clone();
+            let updatable_tools: Vec<ManagedTool> = updates_snapshot
+                .iter()
+                .filter(|i| i.update_available)
+                .map(|i| i.tool)
+                .collect();
+            let last_check_unix = self.settings.last_tool_update_check_unix;
+            let paths_snapshot = self.paths.clone();
+            let has_sys_ffmpeg = self.binaries.is_some();
+            let has_sys_vvenc = self
+                .binaries
+                .as_ref()
+                .is_some_and(|b| b.vvencapp_path.is_some());
+            let has_sys_svtav2 = self
+                .binaries
+                .as_ref()
+                .is_some_and(|b| b.svtav2_path.is_some());
+            let has_sys_rife = self
+                .binaries
+                .as_ref()
+                .is_some_and(|b| b.rife_path.is_some());
+            let has_sys_esrgan = self
+                .binaries
+                .as_ref()
+                .is_some_and(|b| b.realesrgan_path.is_some());
+            let has_sys_waifu2x = self
+                .binaries
+                .as_ref()
+                .is_some_and(|b| b.waifu2x_path.is_some());
+            let mut settings_changed = false;
+            let mut ai_preview_mode_changed = false;
+
+            let mut render_settings_body = |ui: &mut Ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.heading("Automatic Updates");
+                        ui.add_space(4.0);
+                        if ui
+                            .checkbox(
+                                &mut self.settings.auto_check_tool_updates,
+                                "Automatically check for updates on startup (FFmpeg, codecs, AI engines & AI models)",
+                            )
+                            .changed()
+                        {
+                            settings_changed = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.settings.auto_update_managed_tools,
+                                "Automatically install updates for CutDub-managed components",
+                            )
+                            .changed()
+                        {
+                            settings_changed = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if checking_updates {
+                                ui.spinner();
+                                ui.label("Checking for updates...");
+                            } else if ui.button("Check for Updates Now").clicked() {
+                                check_updates_now = true;
+                            }
+                            if !updatable_tools.is_empty()
+                                && ui
+                                    .add_enabled(
+                                        !dl_busy,
+                                        egui::Button::new(format!(
+                                            "Update All ({})",
+                                            updatable_tools.len()
+                                        )),
+                                    )
+                                    .clicked()
+                            {
+                                update_all_tools = updatable_tools.clone();
+                            }
+                            if last_check_unix > 0 && !checking_updates {
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                let age_secs = now.saturating_sub(last_check_unix);
+                                let age_text = if age_secs < 60 {
+                                    "Last checked just now".to_string()
+                                } else if age_secs < 3600 {
+                                    format!("Last checked {} min ago", age_secs / 60)
+                                } else {
+                                    format!("Last checked {} hr ago", age_secs / 3600)
+                                };
+                                ui.label(RichText::new(age_text).small().weak());
+                            }
+                        });
+                        if let Some(err) = &update_err {
+                            ui.label(
+                                RichText::new(err)
+                                    .small()
+                                    .color(Color32::from_rgb(245, 165, 95)),
+                            );
+                        }
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.heading("Managed Components (Toolchain, Codecs & AI Models)");
+                        ui.add_space(4.0);
+
+                        let groups: [(&str, &[ManagedTool]); 3] = [
+                            (
+                                "Core Toolchain & Codecs",
+                                &[ManagedTool::Ffmpeg, ManagedTool::Vvenc, ManagedTool::SvtAv2],
+                            ),
+                            (
+                                "GPU AI Engines",
+                                &[
+                                    ManagedTool::Rife,
+                                    ManagedTool::RealEsrgan,
+                                    ManagedTool::Waifu2x,
+                                ],
+                            ),
+                            (
+                                "AI Filter Models (ONNX)",
+                                &[
+                                    ManagedTool::LamaInpaint,
+                                    ManagedTool::ZeroDceLowLight,
+                                    ManagedTool::DdColor,
+                                    ManagedTool::NafnetDeblur,
+                                ],
+                            ),
+                        ];
+
+                        for (group_title, tools) in groups {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(group_title).strong());
+                            for &tool in tools {
+                                let managed_present = tool.primary_binary_present(&paths_snapshot);
+                                let system_present = match tool {
+                                    ManagedTool::Ffmpeg => has_sys_ffmpeg,
+                                    ManagedTool::Vvenc => has_sys_vvenc,
+                                    ManagedTool::SvtAv2 => has_sys_svtav2,
+                                    ManagedTool::Rife => has_sys_rife,
+                                    ManagedTool::RealEsrgan => has_sys_esrgan,
+                                    ManagedTool::Waifu2x => has_sys_waifu2x,
+                                    _ => false,
+                                };
+                                let manifest = read_installed_manifest(&paths_snapshot, tool);
+                                let update_info =
+                                    updates_snapshot.iter().find(|i| i.tool == tool);
+
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.monospace(format!("{:<40}", tool.display_name()));
+                                    if let Some(info) = update_info.filter(|i| i.update_available) {
+                                        let inst = info
+                                            .installed_version
+                                            .as_deref()
+                                            .unwrap_or("installed");
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{inst} -> {} (Update available)",
+                                                info.latest_display_version
+                                            ))
+                                            .small()
+                                            .color(Color32::from_rgb(245, 195, 95)),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                !dl_busy,
+                                                egui::Button::new("Update Now").small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            request_download = Some(tool);
+                                        }
+                                    } else if managed_present {
+                                        let ver_label = manifest
+                                            .as_ref()
+                                            .map(|m| m.display_version.as_str())
+                                            .unwrap_or("Installed");
+                                        let suffix = if update_info.is_some() {
+                                            " - Up to date"
+                                        } else {
+                                            ""
+                                        };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Managed ({ver_label}){suffix}"
+                                            ))
+                                            .small()
+                                            .color(Color32::from_rgb(110, 225, 145)),
+                                        );
+                                    } else if system_present {
+                                        ui.label(
+                                            RichText::new("System install (external)")
+                                                .small()
+                                                .color(Color32::from_rgb(145, 195, 245)),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                !dl_busy,
+                                                egui::Button::new("Install Managed").small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            request_download = Some(tool);
+                                        }
+                                    } else {
+                                        ui.label(RichText::new("Not installed").small().weak());
+                                        if ui
+                                            .add_enabled(
+                                                !dl_busy,
+                                                egui::Button::new("Download").small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            request_download = Some(tool);
+                                        }
+                                    }
+                                });
+                                if render_tool_download_progress(
+                                    ui,
+                                    tool,
+                                    active_dl_status.as_ref(),
+                                ) {
+                                    cancel_download = true;
+                                }
+                            }
+                        }
+
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Built-in engines (GPU Compute Optical Flow and AI Voice Isolation / RNNoise) are compiled into CutDub and update with CutDub releases. System binaries installed via Homebrew/apt/winget are never overwritten.",
+                            )
+                            .small()
+                            .weak(),
+                        );
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.heading("Preview & Hardware");
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("AI Preview Mode:");
+                            egui::ComboBox::from_id_salt("settings_ai_preview_mode_combo")
+                                .selected_text(self.settings.ai_preview_mode.label())
+                                .show_ui(ui, |ui| {
+                                    for m in AiPreviewMode::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.settings.ai_preview_mode,
+                                                m,
+                                                m.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            ai_preview_mode_changed = true;
+                                            settings_changed = true;
+                                        }
+                                    }
+                                });
+                        });
+                        if ui
+                            .checkbox(
+                                &mut self.settings.prefer_hardware_decode,
+                                "Prefer hardware-accelerated decoding (-hwaccel auto)",
+                            )
+                            .changed()
+                        {
+                            settings_changed = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.settings.show_export_live_preview,
+                                "Show live encoding preview in Output pane (~2 fps)",
+                            )
+                            .changed()
+                        {
+                            settings_changed = true;
+                        }
+                    });
+            };
+
+            let vp_id = egui::ViewportId::from_hash_of("cutdub_dialog_settings");
+            let builder = egui::ViewportBuilder::default()
+                .with_title("CutDub Settings")
+                .with_inner_size([680.0, 620.0])
+                .with_min_inner_size([520.0, 400.0])
+                .with_resizable(true);
+            ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
+                if dl_busy || checking_updates {
+                    vp_ctx.request_repaint_after(Duration::from_millis(50));
+                }
+                if class == egui::ViewportClass::Embedded {
+                    egui::Window::new("CutDub Settings")
+                        .open(&mut open)
+                        .resizable(true)
+                        .default_width(660.0)
+                        .default_height(600.0)
+                        .show(vp_ctx, |ui| render_settings_body(ui));
+                } else {
+                    if vp_ctx.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape))
+                    {
+                        open = false;
+                    }
+                    egui::CentralPanel::default().show(vp_ctx, |ui| {
+                        render_settings_body(ui);
+                    });
+                }
+            });
+
+            if ai_preview_mode_changed {
+                self.ai_preview_applied_key = None;
+                self.ai_preview_debounce = None;
+                self.ai_preview_generation = self.ai_preview_generation.wrapping_add(1);
+                self.ai_preview_in_flight = None;
+            }
+            if settings_changed {
+                let _ = self.settings.save(&self.paths);
+            }
+            if cancel_download {
+                if let Some(h) = &self.tool_download {
+                    h.cancel();
+                }
+                ctx.request_repaint();
+            }
+            if check_updates_now {
+                self.trigger_tool_update_check(true);
+                ctx.request_repaint();
+            }
+            if !update_all_tools.is_empty() {
+                for t in update_all_tools {
+                    if !self.pending_auto_updates.contains(&t) {
+                        self.pending_auto_updates.push(t);
+                    }
+                }
+                ctx.request_repaint();
+            }
+            if let Some(tool) = request_download {
+                self.start_managed_tool_download(tool);
+                ctx.request_repaint();
+            }
+            self.show_settings_dialog = open;
         }
 
         // 4. About Dialog

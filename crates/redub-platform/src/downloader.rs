@@ -47,6 +47,19 @@ pub enum ManagedTool {
 }
 
 impl ManagedTool {
+    pub const ALL: [Self; 10] = [
+        Self::Ffmpeg,
+        Self::Vvenc,
+        Self::SvtAv2,
+        Self::Rife,
+        Self::RealEsrgan,
+        Self::Waifu2x,
+        Self::LamaInpaint,
+        Self::ZeroDceLowLight,
+        Self::DdColor,
+        Self::NafnetDeblur,
+    ];
+
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Ffmpeg => "FFmpeg + ffprobe",
@@ -213,6 +226,93 @@ struct RemoteRelease {
     display_version: String,
     primary_url: String,
     secondary_url: Option<String>,
+    expected_size_bytes: Option<u64>,
+}
+
+fn clean_hf_version_token(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let s = s.strip_prefix("W/").unwrap_or(s);
+    let s = s.trim_matches('"').trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn parse_hf_head_version(
+    linked_etag: Option<&str>,
+    etag: Option<&str>,
+    repo_commit: Option<&str>,
+) -> Option<(String, String)> {
+    let version_id = linked_etag
+        .and_then(clean_hf_version_token)
+        .or_else(|| etag.and_then(clean_hf_version_token))
+        .or_else(|| repo_commit.and_then(clean_hf_version_token))?;
+    let display_version = if version_id.len() > 10 {
+        version_id.chars().take(10).collect()
+    } else {
+        version_id.clone()
+    };
+    Some((version_id, display_version))
+}
+
+fn resolve_latest_onnx_model(tool: ManagedTool) -> Result<RemoteRelease, String> {
+    let (_, url, fallback_ver) = tool
+        .onnx_model_source()
+        .ok_or_else(|| format!("{} is not an ONNX model", tool.display_name()))?;
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
+    let resp = agent
+        .head(url)
+        .header("User-Agent", "CutDub")
+        .call()
+        .map_err(|e| format!("Failed checking latest {}: {e}", tool.display_name()))?;
+    let status = resp.status().as_u16();
+    if !(200..400).contains(&status) {
+        return Err(format!(
+            "Failed checking latest {}: HTTP {status}",
+            tool.display_name()
+        ));
+    }
+    let linked_etag = resp
+        .headers()
+        .get("x-linked-etag")
+        .and_then(|v| v.to_str().ok());
+    let etag = resp.headers().get("etag").and_then(|v| v.to_str().ok());
+    let repo_commit = resp
+        .headers()
+        .get("x-repo-commit")
+        .and_then(|v| v.to_str().ok());
+    let expected_size_bytes = resp
+        .headers()
+        .get("x-linked-size")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| {
+            if (200..300).contains(&status) {
+                resp.headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+            } else {
+                None
+            }
+        });
+    let (version_id, display_version) = parse_hf_head_version(linked_etag, etag, repo_commit)
+        .unwrap_or_else(|| (fallback_ver.to_string(), fallback_ver.to_string()));
+    Ok(RemoteRelease {
+        version_id,
+        display_version,
+        primary_url: url.to_string(),
+        secondary_url: None,
+        expected_size_bytes,
+    })
 }
 
 fn parse_martin_riedl_location(location: &str) -> Option<(String, String)> {
@@ -343,6 +443,7 @@ fn resolve_latest_ffmpeg() -> Result<RemoteRelease, String> {
             display_version,
             primary_url: ffmpeg_url,
             secondary_url: Some(ffprobe_url),
+            expected_size_bytes: None,
         })
     } else if cfg!(all(target_os = "windows", target_arch = "x86_64"))
         || cfg!(all(target_os = "linux", target_arch = "x86_64"))
@@ -370,6 +471,7 @@ fn resolve_latest_ffmpeg() -> Result<RemoteRelease, String> {
             display_version: tag,
             primary_url: url,
             secondary_url: None,
+            expected_size_bytes: None,
         })
     } else {
         Err("Automatic FFmpeg update checks are not supported on this OS/architecture.".into())
@@ -401,6 +503,7 @@ fn resolve_latest_rife() -> Result<RemoteRelease, String> {
         display_version: tag,
         primary_url: url,
         secondary_url: None,
+        expected_size_bytes: None,
     })
 }
 
@@ -431,6 +534,7 @@ fn resolve_latest_realesrgan() -> Result<RemoteRelease, String> {
         display_version: tag,
         primary_url: url,
         secondary_url: None,
+        expected_size_bytes: None,
     })
 }
 
@@ -461,6 +565,7 @@ fn resolve_latest_waifu2x() -> Result<RemoteRelease, String> {
         display_version: tag,
         primary_url: url,
         secondary_url: None,
+        expected_size_bytes: None,
     })
 }
 
@@ -473,9 +578,6 @@ pub fn start_tool_update_check(paths: AppPaths, tools: Vec<ManagedTool>) -> Tool
         let mut results = Vec::with_capacity(tools.len());
         let mut errors = Vec::new();
         for tool in tools {
-            if tool.is_onnx_model() {
-                continue;
-            }
             let remote = match tool {
                 ManagedTool::Ffmpeg => resolve_latest_ffmpeg(),
                 ManagedTool::Vvenc => resolve_latest_codec_plugin("vvenc", "vvencapp", "v1.14.0"),
@@ -486,7 +588,7 @@ pub fn start_tool_update_check(paths: AppPaths, tools: Vec<ManagedTool>) -> Tool
                 ManagedTool::LamaInpaint
                 | ManagedTool::ZeroDceLowLight
                 | ManagedTool::DdColor
-                | ManagedTool::NafnetDeblur => continue,
+                | ManagedTool::NafnetDeblur => resolve_latest_onnx_model(tool),
             };
             match remote {
                 Ok(rel) => {
@@ -495,8 +597,32 @@ pub fn start_tool_update_check(paths: AppPaths, tools: Vec<ManagedTool>) -> Tool
                     let (installed_version, update_available) = if !managed_present {
                         (None, false)
                     } else if let Some(m) = manifest {
-                        let avail = m.version_id != rel.version_id;
-                        (Some(m.display_version), avail)
+                        let mut avail = m.version_id != rel.version_id;
+                        let mut inst_ver = m.display_version;
+                        if avail {
+                            if let Some((filename, _, static_ver)) = tool.onnx_model_source() {
+                                if m.version_id == static_ver {
+                                    let local_size = fs::metadata(tool.install_dir(&paths).join(filename))
+                                        .ok()
+                                        .map(|meta| meta.len());
+                                    if local_size.is_some() && local_size == rel.expected_size_bytes {
+                                        let migrated = InstalledToolManifest {
+                                            tool,
+                                            version_id: rel.version_id.clone(),
+                                            display_version: rel.display_version.clone(),
+                                            installed_at_unix: m.installed_at_unix,
+                                        };
+                                        let _ = write_installed_manifest(
+                                            &tool.install_dir(&paths),
+                                            &migrated,
+                                        );
+                                        inst_ver = rel.display_version.clone();
+                                        avail = false;
+                                    }
+                                }
+                            }
+                        }
+                        (Some(inst_ver), avail)
                     } else {
                         (Some("unknown".into()), true)
                     };
@@ -1588,9 +1714,14 @@ fn install_onnx_model(
     cancel_flag: &AtomicBool,
     tx: &Sender<ToolDownloadEvent>,
 ) -> Result<PathBuf, String> {
-    let (filename, url, version_id) = tool
+    let (filename, url, fallback_version) = tool
         .onnx_model_source()
         .ok_or_else(|| format!("{} is not an ONNX model", tool.display_name()))?;
+    let resolved = resolve_latest_onnx_model(tool).ok();
+    let (manifest_version_id, manifest_display_version) = match &resolved {
+        Some(r) => (r.version_id.clone(), r.display_version.clone()),
+        None => (fallback_version.to_string(), fallback_version.to_string()),
+    };
 
     let tmp = TempDir::new().map_err(|e| format!("Failed to create temp directory: {e}"))?;
     let tmp_file = tmp.path().join(filename);
@@ -1624,8 +1755,8 @@ fn install_onnx_model(
         &target_dir,
         &InstalledToolManifest {
             tool,
-            version_id: version_id.to_string(),
-            display_version: version_id.to_string(),
+            version_id: manifest_version_id,
+            display_version: manifest_display_version,
             installed_at_unix: now_unix_secs(),
         },
     )?;
@@ -1675,6 +1806,7 @@ fn resolve_latest_codec_plugin(
         display_version: version,
         primary_url,
         secondary_url: None,
+        expected_size_bytes: None,
     })
 }
 
@@ -2139,5 +2271,56 @@ mod tests {
         fs::write(vvc_dir.join(binary_executable_name("vvencapp")), b"bin").unwrap();
         assert!(ManagedTool::SvtAv2.primary_binary_present(&paths));
         assert!(ManagedTool::Vvenc.primary_binary_present(&paths));
+    }
+
+    #[test]
+    fn managed_tool_all_contains_all_ten_components() {
+        assert_eq!(ManagedTool::ALL.len(), 10);
+        for expected in [
+            ManagedTool::Ffmpeg,
+            ManagedTool::Vvenc,
+            ManagedTool::SvtAv2,
+            ManagedTool::Rife,
+            ManagedTool::RealEsrgan,
+            ManagedTool::Waifu2x,
+            ManagedTool::LamaInpaint,
+            ManagedTool::ZeroDceLowLight,
+            ManagedTool::DdColor,
+            ManagedTool::NafnetDeblur,
+        ] {
+            assert!(
+                ManagedTool::ALL.contains(&expected),
+                "Missing {:?} from ManagedTool::ALL",
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn parse_hf_head_version_extracts_and_prioritizes_headers() {
+        assert_eq!(
+            parse_hf_head_version(
+                Some("\"1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6\""),
+                Some("\"ignored\""),
+                Some("c3c0c9e468934d62e79c329e35d82dd09ff8c444"),
+            ),
+            Some((
+                "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6".to_string(),
+                "1faef5301d".to_string(),
+            ))
+        );
+        assert_eq!(
+            parse_hf_head_version(None, Some("W/\"abcdef123456\""), Some("fallbackcommit")),
+            Some(("abcdef123456".to_string(), "abcdef1234".to_string()))
+        );
+        assert_eq!(
+            parse_hf_head_version(Some("\"\""), None, Some("c3c0c9e468934d62e79c329e35d82dd0")),
+            Some((
+                "c3c0c9e468934d62e79c329e35d82dd0".to_string(),
+                "c3c0c9e468".to_string(),
+            ))
+        );
+        assert_eq!(parse_hf_head_version(None, None, None), None);
+        assert_eq!(parse_hf_head_version(Some("  "), Some("\"\""), Some("")), None);
     }
 }
