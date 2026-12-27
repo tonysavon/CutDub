@@ -131,6 +131,7 @@ jobs:
       - name: Generate manifest and publish codecs-latest release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           SVTAV2_REF: ${{ inputs.svtav2_ref }}
           VVENC_REF: ${{ inputs.vvenc_ref }}
         run: |
@@ -143,10 +144,12 @@ jobs:
           }
           EOF
           ls -lh
-          if gh release view codecs-latest >/dev/null 2>&1; then
-            gh release upload codecs-latest *.zip codecs-manifest.json --clobber
+          if gh release view codecs-latest --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload codecs-latest *.zip codecs-manifest.json --repo "$GH_REPO" --clobber
           else
             gh release create codecs-latest *.zip codecs-manifest.json \
+              --repo "$GH_REPO" \
+              --target "${GITHUB_SHA}" \
               --title "CutDub Managed Codec Plugins" \
               --notes "Prebuilt standalone SVT-AV2 (${SVTAV2_REF}) and VVenC (${VVENC_REF}) codec plugin binaries built automatically for CutDub's one-click downloader (macOS arm64, Linux x86_64, Windows x86_64)." \
               --prerelease
