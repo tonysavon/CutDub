@@ -166,6 +166,22 @@ impl ManagedTool {
             }
         }
     }
+
+    /// Returns `true` when the primary binary is installed inside CutDub's managed directory
+    /// but a required companion binary added in a newer CutDub release (such as `avmdec` for
+    /// `SVT-AV2`) is still missing.
+    pub fn is_incomplete_install(self, paths: &AppPaths) -> bool {
+        match self {
+            Self::SvtAv2 => {
+                self.primary_binary_present(paths)
+                    && !self
+                        .install_dir(paths)
+                        .join(binary_executable_name("avmdec"))
+                        .is_file()
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Version metadata saved in `<managed_tool_dir>/installed.json`.
@@ -595,8 +611,9 @@ pub fn start_tool_update_check(paths: AppPaths, tools: Vec<ManagedTool>) -> Tool
             match remote {
                 Ok(rel) => {
                     let managed_present = tool.primary_binary_present(&paths);
+                    let incomplete = tool.is_incomplete_install(&paths);
                     let manifest = read_installed_manifest(&paths, tool);
-                    let (installed_version, update_available) = if !managed_present {
+                    let (installed_version, mut update_available) = if !managed_present {
                         (None, false)
                     } else if let Some(m) = manifest {
                         let mut avail = m.version_id != rel.version_id;
@@ -628,6 +645,9 @@ pub fn start_tool_update_check(paths: AppPaths, tools: Vec<ManagedTool>) -> Tool
                     } else {
                         (Some("unknown".into()), true)
                     };
+                    if incomplete {
+                        update_available = true;
+                    }
                     results.push(ToolUpdateInfo {
                         tool,
                         installed_version,
@@ -2336,5 +2356,21 @@ mod tests {
         );
         assert_eq!(parse_hf_head_version(None, None, None), None);
         assert_eq!(parse_hf_head_version(Some("  "), Some("\"\""), Some("")), None);
+    }
+
+    #[test]
+    fn svtav2_incomplete_install_detects_missing_avmdec() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_dirs(tmp.path().join("cfg"), tmp.path().join("cache"));
+        let svt_dir = paths.managed_svtav2_dir();
+        fs::create_dir_all(&svt_dir).unwrap();
+
+        assert!(!ManagedTool::SvtAv2.is_incomplete_install(&paths));
+
+        fs::write(svt_dir.join(binary_executable_name("svtav2")), b"enc").unwrap();
+        assert!(ManagedTool::SvtAv2.is_incomplete_install(&paths));
+
+        fs::write(svt_dir.join(binary_executable_name("avmdec")), b"dec").unwrap();
+        assert!(!ManagedTool::SvtAv2.is_incomplete_install(&paths));
     }
 }

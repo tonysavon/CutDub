@@ -434,7 +434,12 @@ impl CutDubApp {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            if now.saturating_sub(app.settings.last_tool_update_check_unix) >= 86_400 {
+            let has_incomplete = ManagedTool::ALL
+                .into_iter()
+                .any(|t| t.is_incomplete_install(&app.paths));
+            if has_incomplete
+                || now.saturating_sub(app.settings.last_tool_update_check_unix) >= 86_400
+            {
                 let managed: Vec<ManagedTool> = ManagedTool::ALL
                     .into_iter()
                     .filter(|t| t.primary_binary_present(&app.paths))
@@ -759,6 +764,17 @@ impl CutDubApp {
             }
             self.capabilities = caps;
             self.binaries = Some(bins);
+        }
+    }
+
+    fn open_settings_dialog(&mut self, ctx: &Context) {
+        self.show_settings_dialog = true;
+        focus_dialog_viewport(ctx, "cutdub_dialog_settings");
+        if self.tool_updates.is_empty()
+            && self.tool_update_check.is_none()
+            && self.settings.auto_check_tool_updates
+        {
+            self.trigger_tool_update_check(true);
         }
     }
 
@@ -1877,6 +1893,7 @@ impl CutDubApp {
         let mut trigger_export = false;
         let mut trigger_snapshot = false;
         let mut open_framerate_dialog = false;
+        let mut open_settings_dialog = false;
         let mut trigger_delete = false;
         let preview_ready = self.project.resolve_frame(self.project.current_frame)
             .is_some_and(|resolved| self.displayed_frame_key
@@ -1906,8 +1923,7 @@ impl CutDubApp {
                     open_framerate_dialog = true;
                 }
                 if i.consume_key(Modifiers::COMMAND, Key::Comma) {
-                    self.show_settings_dialog = true;
-                    focus_dialog_viewport(ctx, "cutdub_dialog_settings");
+                    open_settings_dialog = true;
                 }
             }
 
@@ -2083,6 +2099,9 @@ impl CutDubApp {
         }
         if open_framerate_dialog {
             self.open_frame_rate_dialog();
+        }
+        if open_settings_dialog {
+            self.open_settings_dialog(ctx);
         }
         if open_dialog {
             if let Some(path) = rfd::FileDialog::new()
@@ -2420,8 +2439,7 @@ impl CutDubApp {
             }
             MenuCommand::RunAutomationScript => self.run_automation_script_dialog(),
             MenuCommand::ShowSettings => {
-                self.show_settings_dialog = true;
-                focus_dialog_viewport(ctx, "cutdub_dialog_settings");
+                self.open_settings_dialog(ctx);
             }
             MenuCommand::ShowFfmpegInfo => {
                 self.show_ffmpeg_dialog = true;
@@ -9528,8 +9546,7 @@ impl CutDubApp {
                 ctx.request_repaint();
             }
             if open_settings {
-                self.show_settings_dialog = true;
-                focus_dialog_viewport(ctx, "cutdub_dialog_settings");
+                self.open_settings_dialog(ctx);
             }
             self.show_ffmpeg_dialog = open;
         }
@@ -9546,13 +9563,18 @@ impl CutDubApp {
             let checking_updates = self.tool_update_check.is_some();
             let updates_snapshot = self.tool_updates.clone();
             let update_err = self.last_update_check_error.clone();
-            let updatable_tools: Vec<ManagedTool> = updates_snapshot
+            let paths_snapshot = self.paths.clone();
+            let mut updatable_tools: Vec<ManagedTool> = updates_snapshot
                 .iter()
                 .filter(|i| i.update_available)
                 .map(|i| i.tool)
                 .collect();
+            for tool in ManagedTool::ALL {
+                if tool.is_incomplete_install(&paths_snapshot) && !updatable_tools.contains(&tool) {
+                    updatable_tools.push(tool);
+                }
+            }
             let last_check_unix = self.settings.last_tool_update_check_unix;
-            let paths_snapshot = self.paths.clone();
             let has_sys_ffmpeg = self.binaries.is_some();
             let has_sys_vvenc = self
                 .binaries
@@ -9680,6 +9702,7 @@ impl CutDubApp {
                             ui.label(RichText::new(group_title).strong());
                             for &tool in tools {
                                 let managed_present = tool.primary_binary_present(&paths_snapshot);
+                                let incomplete = tool.is_incomplete_install(&paths_snapshot);
                                 let system_present = match tool {
                                     ManagedTool::Ffmpeg => has_sys_ffmpeg,
                                     ManagedTool::Vvenc => has_sys_vvenc,
@@ -9717,6 +9740,27 @@ impl CutDubApp {
                                         {
                                             request_download = Some(tool);
                                         }
+                                    } else if incomplete {
+                                        let ver_label = manifest
+                                            .as_ref()
+                                            .map(|m| m.display_version.as_str())
+                                            .unwrap_or("installed");
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Managed ({ver_label} - missing avmdec decoder)"
+                                            ))
+                                            .small()
+                                            .color(Color32::from_rgb(245, 195, 95)),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                !dl_busy,
+                                                egui::Button::new("Update Now").small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            request_download = Some(tool);
+                                        }
                                     } else if managed_present {
                                         let ver_label = manifest
                                             .as_ref()
@@ -9734,6 +9778,15 @@ impl CutDubApp {
                                             .small()
                                             .color(Color32::from_rgb(110, 225, 145)),
                                         );
+                                        if ui
+                                            .add_enabled(
+                                                !dl_busy,
+                                                egui::Button::new("Reinstall").small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            request_download = Some(tool);
+                                        }
                                     } else if system_present {
                                         ui.label(
                                             RichText::new("System install (external)")
