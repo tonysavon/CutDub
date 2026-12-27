@@ -4388,6 +4388,7 @@ fn execute_single_segment_task(
             total_duration,
             base_completed,
             cancel_flag,
+            preview_enabled,
             tx,
         );
     }
@@ -7532,6 +7533,7 @@ fn run_external_svtav2_segment_export(
     total_duration: TimestampUs,
     base_completed: TimestampUs,
     cancel_flag: &Arc<AtomicBool>,
+    preview_enabled: &Arc<AtomicBool>,
     tx: &mpsc::Sender<ExportEvent>,
 ) -> Result<(), ExportError> {
     let src = project
@@ -7649,58 +7651,124 @@ fn run_external_svtav2_segment_export(
         enc_cmd.args(["--rc", "0", "--crf", &q_idx.to_string()]);
     }
     enc_cmd
-        .stdin(Stdio::from(dec_stdout))
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
     let mut enc_child = enc_cmd.spawn()?;
+    let enc_stdin = enc_child
+        .stdin
+        .take()
+        .ok_or_else(|| ExportError::FfmpegFailed("Missing svtav2 stdin pipe".into()))?;
     let enc_stderr = enc_child
         .stderr
         .take()
         .ok_or_else(|| ExportError::FfmpegFailed("Missing svtav2 stderr pipe".into()))?;
 
+    let preview_flag = Arc::clone(preview_enabled);
+    let cancel_for_tee = Arc::clone(cancel_flag);
+    let tx_for_tee = tx.clone();
+    let tee_thread = thread::spawn(move || {
+        tee_y4m_with_live_preview(
+            dec_stdout,
+            enc_stdin,
+            is_10bit,
+            out_fps,
+            base_completed,
+            &preview_flag,
+            &cancel_for_tee,
+            &tx_for_tee,
+        );
+    });
+
+    // Notify UI immediately while SVT-AV2 runs its initial mini-GOP lookahead (~1-2s).
+    let _ = tx.send(ExportEvent::Progress {
+        fraction: 0.0,
+        encoded_time: base_completed,
+        total_duration,
+        fps: 0.0,
+        speed: "AV2 init...".to_string(),
+        size_bytes: 0,
+    });
+
     let start_instant = Instant::now();
-    let reader = BufReader::new(enc_stderr);
+    let mut reader = BufReader::new(enc_stderr);
     let mut last_error = String::new();
     let mut last_frames = 0u64;
+    let mut line_buf = Vec::<u8>::with_capacity(256);
+    let mut chunk = [0u8; 4096];
 
-    for line_res in reader.lines() {
+    loop {
         if cancel_flag.load(Ordering::SeqCst) {
             let _ = enc_child.kill();
             let _ = dec_child.kill();
             let _ = enc_child.wait();
             let _ = dec_child.wait();
+            let _ = tee_thread.join();
             let _ = dec_err_thread.join();
             return Err(ExportError::Cancelled);
         }
-        let Ok(line) = line_res else { break };
-        let trimmed = line.trim();
+        let n = match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        for &byte in &chunk[..n] {
+            if byte == b'\r' || byte == b'\n' {
+                if !line_buf.is_empty() {
+                    let clean = {
+                        let raw = String::from_utf8_lossy(&line_buf);
+                        strip_ansi_escapes(&raw)
+                    };
+                    line_buf.clear();
+                    let trimmed = clean.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let lower = trimmed.to_ascii_lowercase();
+                    if lower.contains("error") || lower.contains("invalid") {
+                        last_error = trimmed.to_string();
+                    }
+                    if let Some(frames) = parse_svtav2_progress_frames(trimmed) {
+                        last_frames = last_frames.max(frames);
+                        let cur_time_us =
+                            ((last_frames as f64 / out_fps) * 1_000_000.0).round() as i64;
+                        let elapsed = start_instant.elapsed().as_secs_f32().max(0.001);
+                        let cur_fps = parse_svtav2_progress_fps(trimmed)
+                            .unwrap_or_else(|| (last_frames as f32) / elapsed);
+                        let speed_x = (cur_fps as f64) / out_fps;
+                        let cur_size = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+                        let encoded = TimestampUs(base_completed.0 + cur_time_us);
+                        let fraction =
+                            ((last_frames as f64 / expected_frames) as f32).clamp(0.0, 0.98);
+                        let _ = tx.send(ExportEvent::Progress {
+                            fraction,
+                            encoded_time: encoded,
+                            total_duration,
+                            fps: cur_fps,
+                            speed: format!("{speed_x:.2}x AV2"),
+                            size_bytes: cur_size,
+                        });
+                    }
+                }
+            } else {
+                line_buf.push(byte);
+            }
+        }
+    }
+    if !line_buf.is_empty() {
+        let clean = strip_ansi_escapes(&String::from_utf8_lossy(&line_buf));
+        let trimmed = clean.trim();
         let lower = trimmed.to_ascii_lowercase();
         if lower.contains("error") || lower.contains("invalid") {
             last_error = trimmed.to_string();
-        }
-        if let Some(frames) = parse_svtav2_progress_frames(trimmed) {
-            last_frames = last_frames.max(frames);
-            let cur_time_us = ((last_frames as f64 / out_fps) * 1_000_000.0).round() as i64;
-            let elapsed = start_instant.elapsed().as_secs_f32().max(0.001);
-            let cur_fps = (last_frames as f32) / elapsed;
-            let speed_x = (cur_fps as f64) / out_fps;
-            let cur_size = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
-            let encoded = TimestampUs(base_completed.0 + cur_time_us);
-            let fraction = ((last_frames as f64 / expected_frames) as f32).clamp(0.0, 0.98);
-            let _ = tx.send(ExportEvent::Progress {
-                fraction,
-                encoded_time: encoded,
-                total_duration,
-                fps: cur_fps,
-                speed: format!("{speed_x:.2}x AV2"),
-                size_bytes: cur_size,
-            });
         }
     }
 
     let enc_status = enc_child.wait()?;
     let dec_status = dec_child.wait()?;
+    let _ = tee_thread.join();
     let dec_err = dec_err_thread.join().unwrap_or_default();
 
     if !dec_status.success() && !enc_status.success() {
@@ -7722,10 +7790,206 @@ fn run_external_svtav2_segment_export(
     Ok(())
 }
 
+/// Forwards a YUV4MPEG2 stream verbatim from `reader` to `writer` while optionally emitting
+/// throttled (~2 fps) RGBA preview frames when `preview_enabled` is true.
+#[allow(clippy::too_many_arguments)]
+fn tee_y4m_with_live_preview<R: Read, W: Write>(
+    reader: R,
+    mut writer: W,
+    is_10bit: bool,
+    out_fps: f64,
+    base_completed: TimestampUs,
+    preview_enabled: &Arc<AtomicBool>,
+    cancel_flag: &Arc<AtomicBool>,
+    tx: &mpsc::Sender<ExportEvent>,
+) {
+    let mut br = BufReader::with_capacity(256 * 1024, reader);
+    let mut header = Vec::new();
+    if br.read_until(b'\n', &mut header).unwrap_or(0) == 0 {
+        return;
+    }
+    if writer.write_all(&header).is_err() {
+        return;
+    }
+
+    let header_str = String::from_utf8_lossy(&header);
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut bps = if is_10bit { 2usize } else { 1usize };
+    let mut sub_x = 2usize;
+    let mut sub_y = 2usize;
+    for tok in header_str.split_whitespace() {
+        if let Some(w) = tok.strip_prefix('W').and_then(|s| s.parse::<usize>().ok()) {
+            width = w;
+        } else if let Some(h) = tok.strip_prefix('H').and_then(|s| s.parse::<usize>().ok()) {
+            height = h;
+        } else if let Some(cs) = tok.strip_prefix('C') {
+            if cs.contains("p10") || cs.contains("p12") || cs.contains("p14") || cs.contains("p16") {
+                bps = 2;
+            }
+            if cs.starts_with("422") {
+                sub_x = 2;
+                sub_y = 1;
+            } else if cs.starts_with("444") {
+                sub_x = 1;
+                sub_y = 1;
+            } else if cs.starts_with("mono") {
+                sub_x = 0;
+                sub_y = 0;
+            }
+        }
+    }
+
+    if width == 0 || height == 0 {
+        let _ = std::io::copy(&mut br, &mut writer);
+        return;
+    }
+
+    let y_bytes = width * height * bps;
+    let uv_w = if sub_x == 0 { 0 } else { width.div_ceil(sub_x) };
+    let uv_h = if sub_y == 0 { 0 } else { height.div_ceil(sub_y) };
+    let uv_bytes = uv_w * uv_h * bps;
+    let frame_bytes = y_bytes + uv_bytes * 2;
+    let mut frame_hdr = Vec::with_capacity(64);
+    let mut frame_buf = vec![0u8; frame_bytes];
+    let mut frame_idx = 0u64;
+    let mut last_preview = Instant::now() - Duration::from_secs(1);
+
+    loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            break;
+        }
+        frame_hdr.clear();
+        match br.read_until(b'\n', &mut frame_hdr) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if !frame_hdr.starts_with(b"FRAME") {
+            let _ = writer.write_all(&frame_hdr);
+            break;
+        }
+        if br.read_exact(&mut frame_buf).is_err() {
+            break;
+        }
+        if writer.write_all(&frame_hdr).is_err() || writer.write_all(&frame_buf).is_err() {
+            break;
+        }
+        if preview_enabled.load(Ordering::Relaxed)
+            && sub_x > 0
+            && sub_y > 0
+            && last_preview.elapsed() >= Duration::from_millis(500)
+        {
+            let (pw, ph, rgba) = y4m_frame_to_preview_rgba(
+                &frame_buf,
+                width,
+                height,
+                uv_w,
+                uv_h,
+                sub_x,
+                sub_y,
+                bps,
+                960,
+            );
+            let encoded_time =
+                TimestampUs(base_completed.0 + ((frame_idx as f64 / out_fps) * 1_000_000.0).round() as i64);
+            let _ = tx.send(ExportEvent::PreviewFrame {
+                width: pw,
+                height: ph,
+                rgba,
+                encoded_time,
+            });
+            last_preview = Instant::now();
+        }
+        frame_idx += 1;
+    }
+    let _ = writer.flush();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn y4m_frame_to_preview_rgba(
+    buf: &[u8],
+    width: usize,
+    height: usize,
+    uv_w: usize,
+    uv_h: usize,
+    sub_x: usize,
+    sub_y: usize,
+    bps: usize,
+    max_width: usize,
+) -> (u32, u32, Vec<u8>) {
+    let scale = if width > max_width {
+        max_width as f32 / width as f32
+    } else {
+        1.0
+    };
+    let pw = ((width as f32 * scale).round() as usize).max(1);
+    let ph = ((height as f32 * scale).round() as usize).max(1);
+    let y_bytes = width * height * bps;
+    let uv_bytes = uv_w * uv_h * bps;
+    let y_plane = &buf[..y_bytes];
+    let u_plane = &buf[y_bytes..y_bytes + uv_bytes];
+    let v_plane = &buf[y_bytes + uv_bytes..y_bytes + uv_bytes * 2];
+
+    let mut rgba = vec![255u8; pw * ph * 4];
+    for dy in 0..ph {
+        let sy = (dy * height) / ph;
+        let cy = (sy / sub_y).min(uv_h.saturating_sub(1));
+        for dx in 0..pw {
+            let sx = (dx * width) / pw;
+            let cx = (sx / sub_x).min(uv_w.saturating_sub(1));
+            let (y_val, u_val, v_val) = if bps == 2 {
+                let yi = (sy * width + sx) * 2;
+                let ci = (cy * uv_w + cx) * 2;
+                let y10 = u16::from_le_bytes([y_plane[yi], y_plane[yi + 1]]) as f32;
+                let u10 = u16::from_le_bytes([u_plane[ci], u_plane[ci + 1]]) as f32;
+                let v10 = u16::from_le_bytes([v_plane[ci], v_plane[ci + 1]]) as f32;
+                (y10 * 0.25, u10 * 0.25, v10 * 0.25)
+            } else {
+                let yi = sy * width + sx;
+                let ci = cy * uv_w + cx;
+                (y_plane[yi] as f32, u_plane[ci] as f32, v_plane[ci] as f32)
+            };
+            // Limited-range BT.709-like conversion suitable for live preview.
+            let c = (y_val - 16.0).max(0.0) * 1.164383;
+            let d = u_val - 128.0;
+            let e = v_val - 128.0;
+            let r = (c + 1.792741 * e).round().clamp(0.0, 255.0) as u8;
+            let g = (c - 0.213249 * d - 0.532909 * e).round().clamp(0.0, 255.0) as u8;
+            let b = (c + 2.112402 * d).round().clamp(0.0, 255.0) as u8;
+            let o = (dy * pw + dx) * 4;
+            rgba[o] = r;
+            rgba[o + 1] = g;
+            rgba[o + 2] = b;
+            rgba[o + 3] = 255;
+        }
+    }
+    (pw as u32, ph as u32, rgba)
+}
+
+fn strip_ansi_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn parse_svtav2_progress_frames(line: &str) -> Option<u64> {
-    // Matches SVT-AV1/SVT-AV2 `--progress 2` lines such as "Encoding:    42/120" or "Frames: 42"
-    if let Some(idx) = line.find("Encoding:") {
-        let rest = line[idx + "Encoding:".len()..].trim_start();
+    // Matches SVT-AV1/SVT-AV2 `--progress 2` lines (with or without ANSI color escapes)
+    // such as "Encoding:    42/120 Frames @ 12.34 fps" or "Frames: 42".
+    let clean = strip_ansi_escapes(line);
+    if let Some(idx) = clean.find("Encoding:") {
+        let rest = clean[idx + "Encoding:".len()..].trim_start();
         let num_str = rest
             .split(|c: char| !c.is_ascii_digit())
             .next()
@@ -7734,8 +7998,8 @@ fn parse_svtav2_progress_frames(line: &str) -> Option<u64> {
             return Some(n);
         }
     }
-    if let Some(idx) = line.find("Frames:") {
-        let rest = line[idx + "Frames:".len()..].trim_start();
+    if let Some(idx) = clean.find("Frames:") {
+        let rest = clean[idx + "Frames:".len()..].trim_start();
         let num_str = rest
             .split(|c: char| !c.is_ascii_digit())
             .next()
@@ -7745,6 +8009,14 @@ fn parse_svtav2_progress_frames(line: &str) -> Option<u64> {
         }
     }
     None
+}
+
+fn parse_svtav2_progress_fps(line: &str) -> Option<f32> {
+    let clean = strip_ansi_escapes(line);
+    let idx = clean.find('@')?;
+    let rest = clean[idx + 1..].trim_start();
+    let tok = rest.split_whitespace().next()?;
+    tok.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
 }
 
 /// Patches the ISO-BMFF `ctts` (Composition Time to Sample) box in `mp4_path` in-place
@@ -9369,6 +9641,22 @@ mod tests {
 
         assert_eq!(parse_svtav2_progress_frames("Encoding:   42/120  15.2 fps"), Some(42));
         assert_eq!(parse_svtav2_progress_frames("Frames: 18"), Some(18));
+        assert_eq!(
+            parse_svtav2_progress_frames(
+                "Encoding: \x1b[33m   42/301 Frames\x1b[0m @ \x1b[32m12.34\x1b[0m fps | \x1b[35m353.84 kb/s\x1b[0m"
+            ),
+            Some(42)
+        );
+        assert_eq!(
+            parse_svtav2_progress_fps(
+                "Encoding: \x1b[33m   42/301 Frames\x1b[0m @ \x1b[32m12.34\x1b[0m fps | \x1b[35m353.84 kb/s\x1b[0m"
+            ),
+            Some(12.34)
+        );
+        assert_eq!(
+            strip_ansi_escapes("\x1b[38;5;248m[0.14 MB]\x1b[0m"),
+            "[0.14 MB]"
+        );
         assert_eq!(parse_svtav2_progress_frames("Svt[info]: done"), None);
 
         let presets = EncodingPreset::built_in_presets();

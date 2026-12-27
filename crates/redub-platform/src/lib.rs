@@ -53,6 +53,10 @@ pub struct FfmpegBinaries {
     #[serde(default)]
     pub svtav2_version: Option<String>,
     #[serde(default)]
+    pub avmdec_path: Option<PathBuf>,
+    #[serde(default)]
+    pub avmdec_version: Option<String>,
+    #[serde(default)]
     pub rife_path: Option<PathBuf>,
     #[serde(default)]
     pub rife_version: Option<String>,
@@ -162,6 +166,29 @@ impl FfmpegBinaries {
             svtav2_path = None;
         }
 
+        let mut avmdec_path =
+            resolve_binary("avmdec", "CUTDUB_AVMDEC", None, Some(&managed_svtav2));
+        if avmdec_path.is_none() {
+            if let Some(parent) = svtav2_path.as_deref().and_then(Path::parent) {
+                let sibling = parent.join(binary_executable_name("avmdec"));
+                if is_executable_file(&sibling) {
+                    avmdec_path = Some(sibling);
+                }
+            }
+        }
+        if avmdec_path.is_none() {
+            if let Some(parent) = ffmpeg_path.parent() {
+                let sibling = parent.join(binary_executable_name("avmdec"));
+                if is_executable_file(&sibling) {
+                    avmdec_path = Some(sibling);
+                }
+            }
+        }
+        let avmdec_version = avmdec_path.as_deref().and_then(probe_avmdec_binary);
+        if avmdec_version.is_none() {
+            avmdec_path = None;
+        }
+
         let mut rife_path = resolve_binary(
             "rife-ncnn-vulkan",
             "CUTDUB_RIFE",
@@ -251,6 +278,8 @@ impl FfmpegBinaries {
             vvencapp_version,
             svtav2_path,
             svtav2_version,
+            avmdec_path,
+            avmdec_version,
             rife_path,
             rife_version,
             realesrgan_path,
@@ -281,6 +310,29 @@ pub fn probe_svtav2_binary(binary_path: &Path) -> Option<String> {
     let lower = combined.to_ascii_lowercase();
     if output.status.success() || lower.contains("svt-av2") || lower.contains("svtav2") {
         Some(first_line)
+    } else {
+        None
+    }
+}
+
+/// Probes `avmdec --help`, accepting either zero or non-zero exit codes as long as the
+/// binary executes and prints usage text mentioning `avmdec` or `usage`.
+pub fn probe_avmdec_binary(binary_path: &Path) -> Option<String> {
+    let mut cmd = Command::new(binary_path);
+    cmd.arg("--help");
+    configure_background_command(&mut cmd);
+    let output = cmd.output().ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}\n{stderr}");
+    let lower = combined.to_ascii_lowercase();
+    if output.status.success() || lower.contains("avmdec") || lower.contains("usage:") {
+        let first_line = combined
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && l.to_ascii_lowercase().contains("avmdec"))
+            .unwrap_or("avmdec (AV2 v1.0.0)");
+        Some(first_line.to_string())
     } else {
         None
     }

@@ -64,7 +64,7 @@ impl ManagedTool {
         match self {
             Self::Ffmpeg => "FFmpeg + ffprobe",
             Self::Vvenc => "VVenC H.266/VVC (vvencapp)",
-            Self::SvtAv2 => "SVT-AV2 (AV2 Encoder)",
+            Self::SvtAv2 => "SVT-AV2 + avmdec (AV2 Encode & Decode)",
             Self::Rife => "RIFE AI (rife-ncnn-vulkan)",
             Self::RealEsrgan => "Real-ESRGAN AI (realesrgan-ncnn-vulkan)",
             Self::Waifu2x => "Waifu2x AI Denoise (waifu2x-ncnn-vulkan)",
@@ -581,7 +581,9 @@ pub fn start_tool_update_check(paths: AppPaths, tools: Vec<ManagedTool>) -> Tool
             let remote = match tool {
                 ManagedTool::Ffmpeg => resolve_latest_ffmpeg(),
                 ManagedTool::Vvenc => resolve_latest_codec_plugin("vvenc", "vvencapp", "v1.14.0"),
-                ManagedTool::SvtAv2 => resolve_latest_codec_plugin("svtav2", "svtav2", "v0.1"),
+                ManagedTool::SvtAv2 => {
+                    resolve_latest_codec_plugin("svtav2", "svtav2", "v0.1+avmdec-v1.0.0")
+                }
                 ManagedTool::Rife => resolve_latest_rife(),
                 ManagedTool::RealEsrgan => resolve_latest_realesrgan(),
                 ManagedTool::Waifu2x => resolve_latest_waifu2x(),
@@ -1818,11 +1820,12 @@ fn install_codec_plugin(
 ) -> Result<PathBuf, String> {
     let (tool_key, asset_prefix, base_bin_name, fallback_ver) = match tool {
         ManagedTool::Vvenc => ("vvenc", "vvencapp", "vvencapp", "v1.14.0"),
-        ManagedTool::SvtAv2 => ("svtav2", "svtav2", "svtav2", "v0.1"),
+        ManagedTool::SvtAv2 => ("svtav2", "svtav2", "svtav2", "v0.1+avmdec-v1.0.0"),
         _ => return Err(format!("{} is not a codec plugin", tool.display_name())),
     };
     let rel = resolve_latest_codec_plugin(tool_key, asset_prefix, fallback_ver)?;
     let bin_filename = binary_executable_name(base_bin_name);
+    let avmdec_filename = binary_executable_name("avmdec");
 
     let tmp = TempDir::new().map_err(|e| format!("Failed to create temp directory: {e}"))?;
     let archive = tmp.path().join(format!("{asset_prefix}.zip"));
@@ -1835,12 +1838,23 @@ fn install_codec_plugin(
         total_bytes: None,
     });
     let staging = tmp.path().join("staging");
-    extract_named_binaries_from_zip(&archive, &staging, &[&bin_filename])?;
+    if tool == ManagedTool::SvtAv2 {
+        extract_named_binaries_from_zip(&archive, &staging, &[&bin_filename, &avmdec_filename])?;
+    } else {
+        extract_named_binaries_from_zip(&archive, &staging, &[&bin_filename])?;
+    }
     clear_macos_quarantine(&staging);
 
     let bin_path = staging.join(&bin_filename);
     if !bin_path.is_file() {
         return Err(format!("Downloaded archive did not contain '{bin_filename}'"));
+    }
+    if tool == ManagedTool::SvtAv2 {
+        let avmdec_path = staging.join(&avmdec_filename);
+        if avmdec_path.is_file() && crate::probe_avmdec_binary(&avmdec_path).is_none() {
+            warn!(path = %avmdec_path.display(), "Downloaded avmdec failed --help probe");
+            let _ = fs::remove_file(&avmdec_path);
+        }
     }
 
     let _ = tx.send(ToolDownloadEvent::Progress {

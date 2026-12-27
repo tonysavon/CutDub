@@ -479,6 +479,8 @@ impl CutDubApp {
                 if let Some(engine) = &mut self.preview_engine {
                     engine.reset();
                 }
+                self.source_texture = None;
+                self.output_texture = None;
                 self.displayed_frame_key = None;
                 self.pending_preview = None;
                 self.preview_latency = None;
@@ -2086,7 +2088,7 @@ impl CutDubApp {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter(
                     "Video Files",
-                    &["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "flv"],
+                    &["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "flv", "ivf"],
                 )
                 .pick_file()
             {
@@ -2127,6 +2129,8 @@ impl CutDubApp {
                 self.filters = ws.filters;
                 self.export_settings = ws.export_settings;
                 self.current_project_path = Some(path.clone());
+                self.source_texture = None;
+                self.output_texture = None;
                 self.displayed_frame_key = None;
                 self.scene_markers.clear();
                 self.quality_report = None;
@@ -2242,7 +2246,7 @@ impl CutDubApp {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter(
                         "Video Files",
-                        &["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "flv"],
+                        &["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "flv", "ivf"],
                     )
                     .pick_file()
                 {
@@ -2818,7 +2822,7 @@ impl CutDubApp {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter(
                         "Video Files",
-                        &["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "flv"],
+                        &["mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "flv", "ivf"],
                     )
                     .pick_file()
                 {
@@ -3031,7 +3035,7 @@ impl CutDubApp {
                                 if let Some(path) = rfd::FileDialog::new()
                                     .add_filter(
                                         "Video Files",
-                                        &["mp4", "mkv", "mov", "avi", "webm", "m4v"],
+                                        &["mp4", "mkv", "mov", "avi", "webm", "m4v", "ivf"],
                                     )
                                     .pick_file()
                                 {
@@ -8800,7 +8804,9 @@ impl CutDubApp {
                     Ok(removed_frames) => {
                         self.scene_markers.clear();
                         self.playback.pause();
-                        self.displayed_frame_key = None;
+                        self.source_texture = None;
+                self.output_texture = None;
+                self.displayed_frame_key = None;
                         self.set_status(
                             format!(
                                 "Ripple-cut {removed_frames} frames across {} black/silent segment(s) (Cmd/Ctrl+Z to Undo).",
@@ -9131,7 +9137,7 @@ impl CutDubApp {
                                     if ui
                                         .add_enabled(
                                             !dl_busy,
-                                            egui::Button::new("Download SVT-AV2 (AV2)"),
+                                            egui::Button::new("Download SVT-AV2 + avmdec (AV2)"),
                                         )
                                         .clicked()
                                     {
@@ -9144,6 +9150,12 @@ impl CutDubApp {
                                     active_dl_status.as_ref(),
                                 ) {
                                     cancel_download = true;
+                                }
+                            }
+                            if let Some(avm_path) = &bins.avmdec_path {
+                                ui.monospace(format!("avmdec:     {}", avm_path.display()));
+                                if let Some(avm_ver) = &bins.avmdec_version {
+                                    ui.monospace(format!("av2 dec:    {avm_ver}"));
                                 }
                             }
                             if let Some(rife_path) = &bins.rife_path {

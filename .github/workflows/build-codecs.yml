@@ -7,6 +7,10 @@ on:
         description: SVT-AV2 git tag or ref
         required: true
         default: v0.1
+      avm_ref:
+        description: AOMedia AVM (avmdec) git tag or ref
+        required: true
+        default: v1.0.0
       vvenc_ref:
         description: VVenC git tag or ref
         required: true
@@ -44,15 +48,17 @@ jobs:
         shell: pwsh
         run: choco install nasm -y --no-progress
 
-      - name: Build SVT-AV2 (AV2)
+      - name: Build SVT-AV2 (AV2 Encoder) + avmdec (AV2 Decoder)
         shell: bash
         env:
           SVTAV2_REF: ${{ inputs.svtav2_ref }}
+          AVM_REF: ${{ inputs.avm_ref }}
           PLAT: ${{ matrix.plat }}
         run: |
           set -euo pipefail
           git clone --depth 1 --branch "$SVTAV2_REF" https://github.com/AOMediaCodec/SVT-AV2.git svt-av2
-          mkdir -p out
+          git clone --depth 1 --branch "$AVM_REF" https://github.com/AOMediaCodec/avm.git avm
+          mkdir -p out pkg-svtav2
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             cmake -S svt-av2 -B svt-av2/build -DCMAKE_BUILD_TYPE=Release \
               -DBUILD_SHARED_LIBS=OFF -DBUILD_APPS=ON -DBUILD_TESTING=OFF -DSVT_AV2_LTO=OFF
@@ -60,9 +66,19 @@ jobs:
             BIN="$(find svt-av2/Bin svt-av2/build -type f -name 'svtav2.exe' | head -n 1)"
             test -n "$BIN"
             "$BIN" --version
-            mkdir -p pkg-svtav2
             cp "$BIN" pkg-svtav2/svtav2.exe
-            cp svt-av2/LICENSE.md pkg-svtav2/LICENSE.md
+            cp svt-av2/LICENSE.md pkg-svtav2/LICENSE-SVT-AV2.md
+
+            cmake -S avm -B avm/build -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=OFF -DCONFIG_AV2_DECODER=1 -DCONFIG_AV2_ENCODER=0 \
+              -DENABLE_EXAMPLES=1 -DENABLE_TESTS=0 -DENABLE_DOCS=0 -DENABLE_TOOLS=0
+            cmake --build avm/build --config Release --target avmdec --parallel
+            DEC_BIN="$(find avm/build -type f -name 'avmdec.exe' | head -n 1)"
+            test -n "$DEC_BIN"
+            ("$DEC_BIN" --help 2>&1 || true) | grep -qi "avmdec"
+            cp "$DEC_BIN" pkg-svtav2/avmdec.exe
+            cp avm/LICENSE pkg-svtav2/LICENSE-AVM.txt
+
             7z a -tzip "out/svtav2-${PLAT}.zip" ./pkg-svtav2/*
           else
             cmake -S svt-av2 -B svt-av2/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -71,11 +87,22 @@ jobs:
             BIN="$(find svt-av2/Bin svt-av2/build -type f -name 'svtav2' -perm -111 | head -n 1)"
             test -n "$BIN"
             "$BIN" --version
-            mkdir -p pkg-svtav2
             cp "$BIN" pkg-svtav2/svtav2
             chmod +x pkg-svtav2/svtav2
-            cp svt-av2/LICENSE.md pkg-svtav2/LICENSE.md
-            (cd pkg-svtav2 && zip -9 "../out/svtav2-${PLAT}.zip" svtav2 LICENSE.md)
+            cp svt-av2/LICENSE.md pkg-svtav2/LICENSE-SVT-AV2.md
+
+            cmake -S avm -B avm/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=OFF -DCONFIG_AV2_DECODER=1 -DCONFIG_AV2_ENCODER=0 \
+              -DENABLE_EXAMPLES=1 -DENABLE_TESTS=0 -DENABLE_DOCS=0 -DENABLE_TOOLS=0
+            cmake --build avm/build --target avmdec --parallel
+            DEC_BIN="$(find avm/build -type f -name 'avmdec' -perm -111 | head -n 1)"
+            test -n "$DEC_BIN"
+            ("$DEC_BIN" --help 2>&1 || true) | grep -qi "avmdec"
+            cp "$DEC_BIN" pkg-svtav2/avmdec
+            chmod +x pkg-svtav2/avmdec
+            cp avm/LICENSE pkg-svtav2/LICENSE-AVM.txt
+
+            (cd pkg-svtav2 && zip -9 "../out/svtav2-${PLAT}.zip" svtav2 avmdec LICENSE-SVT-AV2.md LICENSE-AVM.txt)
           fi
 
       - name: Build VVenC (H.266/VVC)
@@ -133,13 +160,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           SVTAV2_REF: ${{ inputs.svtav2_ref }}
+          AVM_REF: ${{ inputs.avm_ref }}
           VVENC_REF: ${{ inputs.vvenc_ref }}
         run: |
           set -euo pipefail
           cd dist
+          SVT_MANIFEST_VER="${SVTAV2_REF}+avmdec-${AVM_REF}"
           cat > codecs-manifest.json <<EOF
           {
-            "svtav2": { "version": "${SVTAV2_REF}" },
+            "svtav2": { "version": "${SVT_MANIFEST_VER}" },
             "vvenc": { "version": "${VVENC_REF}" }
           }
           EOF
@@ -151,6 +180,6 @@ jobs:
               --repo "$GH_REPO" \
               --target "${GITHUB_SHA}" \
               --title "CutDub Managed Codec Plugins" \
-              --notes "Prebuilt standalone SVT-AV2 (${SVTAV2_REF}) and VVenC (${VVENC_REF}) codec plugin binaries built automatically for CutDub's one-click downloader (macOS arm64, Linux x86_64, Windows x86_64)." \
+              --notes "Prebuilt standalone SVT-AV2 (${SVTAV2_REF}) + avmdec (${AVM_REF}) and VVenC (${VVENC_REF}) codec plugin binaries built automatically for CutDub's one-click downloader (macOS arm64, Linux x86_64, Windows x86_64)." \
               --prerelease
           fi

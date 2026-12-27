@@ -1041,6 +1041,8 @@ mod tests {
             vvencapp_version: None,
             svtav2_path: None,
             svtav2_version: None,
+            avmdec_path: None,
+            avmdec_version: None,
             rife_path: None,
             rife_version: None,
             realesrgan_path: None,

@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -411,6 +411,7 @@ struct FfprobeStream {
     index: usize,
     codec_type: Option<String>,
     codec_name: Option<String>,
+    codec_tag_string: Option<String>,
     pix_fmt: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
@@ -438,6 +439,108 @@ struct FfprobeFormat {
 struct FfprobeTags {
     language: Option<String>,
     title: Option<String>,
+}
+
+/// Parsed header and packet metadata for an AV2 (`AV02`) IVF container file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Av2IvfInfo {
+    pub width: u32,
+    pub height: u32,
+    pub fps: Rational,
+    pub packet_count: u64,
+    pub total_frames: u64,
+}
+
+/// Inspects a file as an On2 IVF container carrying an `AV02` (AV2) bitstream.
+/// Walks 12-byte packet headers (seeking over payloads) so temporal-unit packing
+/// does not under-report the real display frame count (e.g. 31 TU packets for 60 frames).
+pub fn inspect_av2_ivf(path: &Path) -> Option<Av2IvfInfo> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hdr = [0u8; 32];
+    file.read_exact(&mut hdr).ok()?;
+    if &hdr[0..4] != b"DKIF" || &hdr[8..12] != b"AV02" {
+        return None;
+    }
+    let hdr_len = u16::from_le_bytes([hdr[6], hdr[7]]) as u64;
+    let width = u16::from_le_bytes([hdr[12], hdr[13]]) as u32;
+    let height = u16::from_le_bytes([hdr[14], hdr[15]]) as u32;
+    let rate = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]).max(1) as i64;
+    let scale = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]).max(1) as i64;
+    let header_nframes = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]) as u64;
+    let file_len = file.metadata().ok().map(|m| m.len()).unwrap_or(0);
+
+    let mut pos = hdr_len.max(32);
+    if file.seek(SeekFrom::Start(pos)).is_err() {
+        return None;
+    }
+    let mut packet_count = 0u64;
+    let mut min_pts: Option<u64> = None;
+    let mut max_pts: Option<u64> = None;
+    let mut pkt_hdr = [0u8; 12];
+    while pos + 12 <= file_len {
+        if file.read_exact(&mut pkt_hdr).is_err() {
+            break;
+        }
+        let fsize = u32::from_le_bytes([pkt_hdr[0], pkt_hdr[1], pkt_hdr[2], pkt_hdr[3]]) as u64;
+        let pts = u64::from_le_bytes([
+            pkt_hdr[4], pkt_hdr[5], pkt_hdr[6], pkt_hdr[7], pkt_hdr[8], pkt_hdr[9], pkt_hdr[10],
+            pkt_hdr[11],
+        ]);
+        if pos + 12 + fsize > file_len {
+            break;
+        }
+        min_pts = Some(min_pts.map_or(pts, |m| m.min(pts)));
+        max_pts = Some(max_pts.map_or(pts, |m| m.max(pts)));
+        packet_count += 1;
+        pos += 12 + fsize;
+        if file.seek(SeekFrom::Start(pos)).is_err() {
+            break;
+        }
+    }
+
+    let pts_span_frames = match (min_pts, max_pts) {
+        (Some(lo), Some(hi)) if hi >= lo => hi.saturating_sub(lo).saturating_add(1),
+        _ => 0,
+    };
+    let total_frames = pts_span_frames
+        .max(packet_count)
+        .max(header_nframes)
+        .max(1);
+
+    Some(Av2IvfInfo {
+        width,
+        height,
+        fps: Rational::new(rate, scale),
+        packet_count,
+        total_frames,
+    })
+}
+
+fn spawn_avmdec_y4m(avmdec_path: &Path, input_path: &Path) -> Result<(Child, ChildStdout), MediaError> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(16))
+        .unwrap_or(4);
+    let mut cmd = Command::new(avmdec_path);
+    configure_background_command(&mut cmd);
+    cmd.args(["-t", &threads.to_string(), "-o", "-"])
+        .arg(input_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| MediaError::DecodeFailed("Missing avmdec stdout pipe".into()))?;
+    Ok((child, stdout))
+}
+
+fn use_avmdec_for_clip(binaries: &FfmpegBinaries, clip: &SourceClip) -> Option<std::path::PathBuf> {
+    if clip.video_codec.eq_ignore_ascii_case("av2") {
+        binaries.avmdec_path.clone()
+    } else {
+        None
+    }
 }
 
 /// Probes a video file using `ffprobe` and returns a `SourceClip`.
@@ -469,12 +572,39 @@ pub fn probe_media_file(
         .find(|s| s.codec_type.as_deref() == Some("video"))
         .ok_or_else(|| MediaError::NoVideoStream(path.display().to_string()))?;
 
-    let width = video_stream.width.unwrap_or(1920);
-    let height = video_stream.height.unwrap_or(1080);
-    let video_codec = video_stream
+    let ivf_info = inspect_av2_ivf(path);
+    let is_av2 = ivf_info.is_some()
+        || video_stream
+            .codec_tag_string
+            .as_deref()
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("AV02"));
+    let ffprobe_has_decoder = video_stream
         .codec_name
-        .clone()
-        .unwrap_or_else(|| "unknown".to_string());
+        .as_deref()
+        .is_some_and(|c| !c.is_empty() && c != "unknown" && c != "none");
+
+    if is_av2 && !ffprobe_has_decoder && binaries.avmdec_path.is_none() {
+        return Err(MediaError::ProbeFailed(
+            "AV2 (.ivf) playback requires the avmdec decoder. Open Settings (Cmd/Ctrl+,) and click Download or Update Now on SVT-AV2 + avmdec.".into(),
+        ));
+    }
+
+    let width = video_stream
+        .width
+        .or_else(|| ivf_info.as_ref().map(|i| i.width))
+        .unwrap_or(1920);
+    let height = video_stream
+        .height
+        .or_else(|| ivf_info.as_ref().map(|i| i.height))
+        .unwrap_or(1080);
+    let video_codec = if is_av2 {
+        "av2".to_string()
+    } else {
+        video_stream
+            .codec_name
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string())
+    };
     let pixel_format = video_stream
         .pix_fmt
         .clone()
@@ -490,7 +620,10 @@ pub fn probe_media_file(
         .as_deref()
         .and_then(Rational::parse)
         .filter(|r| r.num > 0 && r.den > 0);
-    let nominal_fps = avg_fps.or(r_fps).unwrap_or(Rational::new(30, 1));
+    let nominal_fps = avg_fps
+        .or(r_fps)
+        .or_else(|| ivf_info.as_ref().map(|i| i.fps))
+        .unwrap_or(Rational::new(30, 1));
     let time_base = video_stream
         .time_base
         .as_deref()
@@ -510,13 +643,15 @@ pub fn probe_media_file(
         })
         .unwrap_or(1.0);
 
-    let est_frames = video_stream
-        .nb_frames
-        .as_deref()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or_else(|| {
-            ((duration_secs * nominal_fps.as_f64()).round() as u64).max(1)
-        });
+    let est_frames = if let Some(ref ivf) = ivf_info {
+        ivf.total_frames
+    } else {
+        video_stream
+            .nb_frames
+            .as_deref()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or_else(|| ((duration_secs * nominal_fps.as_f64()).round() as u64).max(1))
+    };
 
     let timing = if scan_exact_packets {
         match probe_packet_timing_map(binaries, path, nominal_fps, time_base) {
@@ -707,6 +842,14 @@ pub fn probe_packet_timing_map(
     nominal_fps: Rational,
     time_base: Rational,
 ) -> Result<FrameTimingMap, MediaError> {
+    if let Some(ivf) = inspect_av2_ivf(path) {
+        return Ok(FrameTimingMap::from_cfr(
+            ivf.total_frames,
+            nominal_fps,
+            time_base,
+            30,
+        ));
+    }
     let mut cmd = Command::new(&binaries.ffprobe_path);
     cmd.args([
         "-v",
@@ -863,24 +1006,45 @@ pub fn export_frame_snapshot(
     let clamped = source_frame.min(clip.timing.total_frames().saturating_sub(1));
     let target_pts = clip.timing.frame_to_timestamp(clamped);
 
+    let mut avm_child: Option<Child> = None;
     let mut cmd = Command::new(&binaries.ffmpeg_path);
     configure_background_command(&mut cmd);
     cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
-    if target_pts.0 > 0 {
-        cmd.arg("-ss")
-            .arg(format!("{:.6}", target_pts.as_seconds_f64()));
+
+    let mut vf_parts: Vec<String> = Vec::new();
+    if let Some(avmdec_path) = use_avmdec_for_clip(binaries, clip) {
+        let (child, y4m_out) = spawn_avmdec_y4m(&avmdec_path, &clip.path)?;
+        avm_child = Some(child);
+        if clamped > 0 {
+            vf_parts.push(format!("trim=start_frame={clamped},setpts=PTS-STARTPTS"));
+        }
+        cmd.args(["-f", "yuv4mpegpipe", "-i", "pipe:0"]);
+        cmd.stdin(Stdio::from(y4m_out));
+    } else {
+        if target_pts.0 > 0 {
+            cmd.arg("-ss")
+                .arg(format!("{:.6}", target_pts.as_seconds_f64()));
+        }
+        cmd.arg("-i").arg(&clip.path);
+        cmd.args(["-map", &format!("0:{}", clip.video_stream_index)]);
     }
-    cmd.arg("-i").arg(&clip.path);
-    cmd.args(["-map", &format!("0:{}", clip.video_stream_index)]);
     if let Some(vf) = vf_filtergraph {
         if !vf.is_empty() {
-            cmd.args(["-vf", vf]);
+            vf_parts.push(vf.to_string());
         }
+    }
+    if !vf_parts.is_empty() {
+        cmd.args(["-vf", &vf_parts.join(",")]);
     }
     cmd.args(["-frames:v", "1"]);
     cmd.arg(output_path);
 
-    let out = cmd.output()?;
+    let out = cmd.output();
+    if let Some(mut child) = avm_child {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let out = out?;
     if !out.status.success() {
         return Err(MediaError::DecodeFailed(
             String::from_utf8_lossy(&out.stderr).to_string(),
@@ -1256,6 +1420,7 @@ pub trait VideoFrameDecoder: Send + Sync {
 /// one by one without re-opening the media file or re-seeking between bursts.
 pub struct ContinuousFrameStream {
     child: Arc<Mutex<Child>>,
+    upstream_child: Option<Arc<Mutex<Child>>>,
     stdout: ChildStdout,
     pub clip: Arc<SourceClip>,
     pub next_frame: u64,
@@ -1300,6 +1465,12 @@ impl ContinuousFrameStream {
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some(upstream) = &self.upstream_child {
+            if let Ok(mut child) = upstream.lock() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
 }
@@ -1348,35 +1519,50 @@ impl FfmpegProcessDecoder {
             Self::compute_preview_dimensions(clip.width, clip.height, max_dimension);
         let target_pts = clip.timing.frame_to_timestamp(clamped_start);
 
+        let mut upstream_child: Option<Arc<Mutex<Child>>> = None;
         let mut cmd = Command::new(&self.binaries.ffmpeg_path);
         configure_background_command(&mut cmd);
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
 
-        if use_hwaccel && self.hwaccel_backend != "none" {
-            cmd.args(["-hwaccel", &self.hwaccel_backend]);
+        let mut vf_parts: Vec<String> = Vec::new();
+        if let Some(avmdec_path) = use_avmdec_for_clip(&self.binaries, &clip) {
+            let (avm_proc, y4m_out) = spawn_avmdec_y4m(&avmdec_path, &clip.path)?;
+            upstream_child = Some(Arc::new(Mutex::new(avm_proc)));
+            if clamped_start > 0 {
+                vf_parts.push(format!("trim=start_frame={clamped_start},setpts=PTS-STARTPTS"));
+            }
+            cmd.args(["-f", "yuv4mpegpipe", "-i", "pipe:0"]);
+            cmd.stdin(Stdio::from(y4m_out));
         } else {
-            // Match the export crate's decoder configuration: multi-threaded
-            // frame+slice decoding on software paths.
-            cmd.args(["-threads", "0", "-thread_type", "frame+slice"]);
+            if use_hwaccel && self.hwaccel_backend != "none" {
+                cmd.args(["-hwaccel", &self.hwaccel_backend]);
+            } else {
+                // Match the export crate's decoder configuration: multi-threaded
+                // frame+slice decoding on software paths.
+                cmd.args(["-threads", "0", "-thread_type", "frame+slice"]);
+            }
+
+            // Cap demuxer probing on every seek-spawn. The exact timing/keyframe table is
+            // already built by the probe pass, so deep re-analysis here is pure latency
+            // (a concern especially for cloud-backed storage such as Google Drive).
+            cmd.args(["-analyzeduration", "0", "-probesize", "1000000"]);
+
+            // Single-stage frame-accurate input seek: FFmpeg seeks the demuxer to the container's
+            // actual preceding keyframe and decodes forward internally to the exact timestamp.
+            if target_pts.0 > 0 {
+                cmd.arg("-ss")
+                    .arg(format!("{:.6}", target_pts.as_seconds_f64()));
+            }
+
+            cmd.arg("-i").arg(&clip.path);
+            cmd.args(["-map", &format!("0:{}", clip.video_stream_index)]);
         }
-
-        // Cap demuxer probing on every seek-spawn. The exact timing/keyframe table is
-        // already built by the probe pass, so deep re-analysis here is pure latency
-        // (a concern especially for cloud-backed storage such as Google Drive).
-        cmd.args(["-analyzeduration", "0", "-probesize", "1000000"]);
-
-        // Single-stage frame-accurate input seek: FFmpeg seeks the demuxer to the container's
-        // actual preceding keyframe and decodes forward internally to the exact timestamp.
-        if target_pts.0 > 0 {
-            cmd.arg("-ss")
-                .arg(format!("{:.6}", target_pts.as_seconds_f64()));
-        }
-
-        cmd.arg("-i").arg(&clip.path);
-        cmd.args(["-map", &format!("0:{}", clip.video_stream_index)]);
 
         if out_w != clip.width || out_h != clip.height {
-            cmd.args(["-vf", &format!("scale={out_w}:{out_h}:flags=fast_bilinear")]);
+            vf_parts.push(format!("scale={out_w}:{out_h}:flags=fast_bilinear"));
+        }
+        if !vf_parts.is_empty() {
+            cmd.args(["-vf", &vf_parts.join(",")]);
         }
 
         if let Some(limit) = max_frames {
@@ -1401,6 +1587,7 @@ impl FfmpegProcessDecoder {
 
         Ok(ContinuousFrameStream {
             child: Arc::new(Mutex::new(child)),
+            upstream_child,
             stdout,
             clip,
             next_frame: clamped_start,
@@ -1422,23 +1609,35 @@ impl FfmpegProcessDecoder {
         let clamped = source_frame.min(total - 1);
         let target_pts = clip.timing.frame_to_timestamp(clamped);
 
+        let mut avm_child: Option<Child> = None;
         let mut cmd = Command::new(&self.binaries.ffmpeg_path);
         configure_background_command(&mut cmd);
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
-        // Single-stage input seek directly to the target timestamp: FFmpeg positions the
-        // demuxer at the preceding keyframe and decodes forward internally, so the
-        // filtergraph only runs on the frames we actually keep (a second output-side
-        // `-ss` would re-run it on every discarded frame).
-        if target_pts.0 > 0 {
-            cmd.arg("-ss")
-                .arg(format!("{:.6}", target_pts.as_seconds_f64()));
+        let mut vf_parts: Vec<String> = Vec::new();
+        if let Some(avmdec_path) = use_avmdec_for_clip(&self.binaries, clip) {
+            let (proc, y4m_out) = spawn_avmdec_y4m(&avmdec_path, &clip.path)?;
+            avm_child = Some(proc);
+            if clamped > 0 {
+                vf_parts.push(format!("trim=start_frame={clamped},setpts=PTS-STARTPTS"));
+            }
+            cmd.args(["-f", "yuv4mpegpipe", "-i", "pipe:0"]);
+            cmd.stdin(Stdio::from(y4m_out));
+        } else {
+            // Single-stage input seek directly to the target timestamp: FFmpeg positions the
+            // demuxer at the preceding keyframe and decodes forward internally, so the
+            // filtergraph only runs on the frames we actually keep (a second output-side
+            // `-ss` would re-run it on every discarded frame).
+            if target_pts.0 > 0 {
+                cmd.arg("-ss")
+                    .arg(format!("{:.6}", target_pts.as_seconds_f64()));
+            }
+            cmd.arg("-i").arg(&clip.path);
+            cmd.args(["-map", &format!("0:{}", clip.video_stream_index)]);
         }
-        cmd.arg("-i").arg(&clip.path);
+        vf_parts.push(vf_filtergraph.to_string());
         cmd.args([
-            "-map",
-            &format!("0:{}", clip.video_stream_index),
             "-vf",
-            vf_filtergraph,
+            &vf_parts.join(","),
             "-frames:v",
             "1",
             "-f",
@@ -1447,7 +1646,12 @@ impl FfmpegProcessDecoder {
             "rgba",
             "pipe:1",
         ]);
-        let output = cmd.output()?;
+        let output = cmd.output();
+        if let Some(mut child) = avm_child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let output = output?;
         let expected_bytes = (out_w as usize) * (out_h as usize) * 4;
         if output.stdout.len() < expected_bytes {
             return Err(MediaError::DecodeFailed(
@@ -1496,31 +1700,46 @@ impl FfmpegProcessDecoder {
 
         let target_pts = clip.timing.frame_to_timestamp(clamped_start);
 
+        let mut avm_child: Option<Child> = None;
         let mut cmd = Command::new(&self.binaries.ffmpeg_path);
         configure_background_command(&mut cmd);
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"]);
 
-        if use_hwaccel && self.hwaccel_backend != "none" {
-            cmd.args(["-hwaccel", &self.hwaccel_backend]);
+        let mut vf_parts: Vec<String> = Vec::new();
+        if let Some(avmdec_path) = use_avmdec_for_clip(&self.binaries, clip) {
+            let (proc, y4m_out) = spawn_avmdec_y4m(&avmdec_path, &clip.path)?;
+            avm_child = Some(proc);
+            if clamped_start > 0 {
+                vf_parts.push(format!("trim=start_frame={clamped_start},setpts=PTS-STARTPTS"));
+            }
+            cmd.args(["-f", "yuv4mpegpipe", "-i", "pipe:0"]);
+            cmd.stdin(Stdio::from(y4m_out));
         } else {
-            cmd.args(["-threads", "0", "-thread_type", "frame+slice"]);
+            if use_hwaccel && self.hwaccel_backend != "none" {
+                cmd.args(["-hwaccel", &self.hwaccel_backend]);
+            } else {
+                cmd.args(["-threads", "0", "-thread_type", "frame+slice"]);
+            }
+
+            // Cap demuxer probing on every seek-spawn; the exact timing table is
+            // already built by the probe pass.
+            cmd.args(["-analyzeduration", "0", "-probesize", "1000000"]);
+
+            if target_pts.0 > 0 {
+                cmd.arg("-ss")
+                    .arg(format!("{:.6}", target_pts.as_seconds_f64()));
+            }
+
+            cmd.arg("-i").arg(&clip.path);
+
+            cmd.args(["-map", &format!("0:{}", clip.video_stream_index)]);
         }
-
-        // Cap demuxer probing on every seek-spawn; the exact timing table is
-        // already built by the probe pass.
-        cmd.args(["-analyzeduration", "0", "-probesize", "1000000"]);
-
-        if target_pts.0 > 0 {
-            cmd.arg("-ss")
-                .arg(format!("{:.6}", target_pts.as_seconds_f64()));
-        }
-
-        cmd.arg("-i").arg(&clip.path);
-
-        cmd.args(["-map", &format!("0:{}", clip.video_stream_index)]);
 
         if out_w != clip.width || out_h != clip.height {
-            cmd.args(["-vf", &format!("scale={out_w}:{out_h}:flags=fast_bilinear")]);
+            vf_parts.push(format!("scale={out_w}:{out_h}:flags=fast_bilinear"));
+        }
+        if !vf_parts.is_empty() {
+            cmd.args(["-vf", &vf_parts.join(",")]);
         }
 
         cmd.args([
@@ -1566,6 +1785,10 @@ impl FfmpegProcessDecoder {
         }
 
         let status = child.wait()?;
+        if let Some(mut avm) = avm_child {
+            let _ = avm.kill();
+            let _ = avm.wait();
+        }
         if decoded.is_empty() && !status.success() {
             return Err(MediaError::DecodeFailed(format!(
                 "FFmpeg decode exited with {status} at frame {clamped_start}"
@@ -1765,5 +1988,42 @@ mod tests {
             &bins.ffmpeg_path,
             "nonexistent_hw_encoder"
         ));
+    }
+
+    #[test]
+    fn inspect_av2_ivf_computes_true_frame_count_across_tu_packets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.ivf");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"DKIF");
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // version
+        bytes.extend_from_slice(&32u16.to_le_bytes()); // header length
+        bytes.extend_from_slice(b"AV02");
+        bytes.extend_from_slice(&640u16.to_le_bytes());
+        bytes.extend_from_slice(&360u16.to_le_bytes());
+        bytes.extend_from_slice(&30u32.to_le_bytes()); // rate
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // scale
+        bytes.extend_from_slice(&31u32.to_le_bytes()); // TU count (as written by SVT-AV2)
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // unused
+
+        let mut pts_values = vec![0u64];
+        for p in (1u64..=59).step_by(2) {
+            pts_values.push(p);
+        }
+        assert_eq!(pts_values.len(), 31);
+        for pts in pts_values {
+            let payload = [0xAAu8; 16];
+            bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&pts.to_le_bytes());
+            bytes.extend_from_slice(&payload);
+        }
+        std::fs::write(&path, &bytes).unwrap();
+
+        let info = inspect_av2_ivf(&path).expect("Expected valid AV2 IVF metadata");
+        assert_eq!(info.width, 640);
+        assert_eq!(info.height, 360);
+        assert_eq!(info.fps, Rational::new(30, 1));
+        assert_eq!(info.packet_count, 31);
+        assert_eq!(info.total_frames, 60);
     }
 }
